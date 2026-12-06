@@ -40,6 +40,7 @@ from zoneinfo import ZoneInfo  # Python 3.9+ 내장 (한국시간 변환용)
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time  # ⑧ 수정: 함수 내 반복 import 제거, 상단에서 한 번만
 import os
+import json
 import numpy as np  # 상관관계 계산용
 
 from config        import load_settings
@@ -1045,6 +1046,13 @@ def _build_momentum_section(모멘텀_결과_맵, 장세, settings, backtest_mom
         f"━━━━━━━━━━━━━━━━━━━━━━━\n"
     )
 
+    # v5.27: 실전 성과 게이트 — 관찰 모드면 배너 아래 경고
+    try:
+        import performance_tracker as _ptg
+        배너 += _ptg.format_gate_warning(_ptg.get_strategy_gate("모멘텀", settings), "모멘텀 전략")
+    except Exception:
+        pass
+
     # 모멘텀이 '끔'이면 비활성 안내만
     if 장세["모멘텀_가중"] == "끔":
         return (배너 +
@@ -1347,6 +1355,12 @@ def run_analysis(include_crypto=True, include_markets=None):
     # 🛡️ 안정 전략 섹션 (헤더를 항상 표시 → 모멘텀 ⚡ 섹션과 대칭)
     # 신호가 없을 때도 "오류가 아니라 정상적으로 없음"임을 명확히 알린다.
     리포트 += "\n🛡️ *안정 전략 — 눌림목·중기 (매수 신호)*\n"
+    # v5.27: 실전 기대값이 마이너스면 '관찰 모드' 경고 (신호는 추적용으로 계속 표시)
+    try:
+        import performance_tracker as _ptg
+        리포트 += _ptg.format_gate_warning(_ptg.get_strategy_gate("안정", settings), "안정 전략")
+    except Exception:
+        pass
     if 매수신호_섹션:
         리포트 += 매수신호_섹션
     else:
@@ -1411,7 +1425,13 @@ def run_analysis(include_crypto=True, include_markets=None):
     # 인라인 로직은 performance_tracker.record_and_grade로 추출 (v5.19 리팩토링)
     try:
         import performance_tracker as _pt
-        _채점 = _pt.record_and_grade(신호_종목_요약, 모멘텀_결과_맵, get_price_data)
+        _국면 = phase_result.phase.value if phase_result else ""
+        _채점 = _pt.record_and_grade(신호_종목_요약, 모멘텀_결과_맵, get_price_data,
+                                     settings=settings, 국면=_국면)
+        if _채점.get("재채점"):
+            print(f"  🔁 새 채점 기준({_pt.GRADING_VERSION})으로 과거 신호 {_채점['재채점']}건 재채점")
+        if _채점.get("중복"):
+            print(f"  🧹 중복 신호 {_채점['중복']}건 표시 (같은 종목 보유 중 재신호 → 통계 제외)")
         if _채점["채점"] > 0:
             print(f"  📈 성과 채점: {_채점['채점']}건 "
                   f"({_채점['승']}승 {_채점['패']}패 {_채점['중립']}중립)")
@@ -1419,6 +1439,33 @@ def run_analysis(include_crypto=True, include_markets=None):
             _알림텍스트 = _pt.format_grading_alerts(_채점)
             if _알림텍스트:
                 리포트 += "\n" + _알림텍스트 + "─────────────────────────\n"
+
+        # 실전 성과 게이트 상태 로그 (관찰 모드 여부)
+        for _전략 in ("안정", "모멘텀"):
+            _g = _pt.get_strategy_gate(_전략, settings)
+            print(f"  🚦 {_전략} 게이트: {_g['상태']} — {_g['설명']}")
+
+        # 파라미터 비교 연구: 하루 1회만 (가격은 캐시 재사용, 결과는 참고용)
+        _study_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                   "variant_study.json")
+        _오늘 = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+        _이미 = False
+        try:
+            with open(_study_path, encoding="utf-8") as _f:
+                _이미 = json.load(_f).get("생성일", "").startswith(_오늘)
+        except Exception:
+            pass
+        if not _이미:
+            _study = _pt.run_variant_study(get_price_data, settings)
+            for _전략 in ("안정", "모멘텀"):
+                print(f"  📐 [{_전략}] 파라미터 비교 (건당 평균 순):")
+                for _row in _study.get(_전략, [])[:9]:
+                    print(f"     {'★' if _row['현재'] else ' '} {_row['이름']:<28} "
+                          f"n={_row['n']:>3} 승률 {_row['승률']:>5}% "
+                          f"평균 {_row['평균']:+.2f}% PF {_row['PF']}")
+            _vtxt = _pt.format_variant_study(_study)
+            if _vtxt:
+                리포트 += "\n" + _vtxt + "─────────────────────────\n"
     except Exception as _e:
         print(f"  ⚠️ 성과 추적 오류: {_e}")
 
