@@ -744,6 +744,7 @@ def _reset_ai(monkeypatch, groq=True, gemini=True):
     for p in ai.AI_STATUS:
         ai.AI_STATUS[p] = {"ok": 0, "fail": 0, "last_err": "", "model": None}
     ai._DEAD_MODELS.clear(); ai._AVAILABLE.clear(); ai._ANNOUNCED = True
+    ai._SEARCH_UNSUPPORTED.clear()
     for k in ("AI_GROQ_MODELS", "AI_GEMINI_MODELS", "AI_SEARCH_MODELS"):
         monkeypatch.delenv(k, raising=False)
     if groq: monkeypatch.setenv("GROQ_API_KEY", "g")
@@ -919,3 +920,57 @@ class TestAINews:
                   "_get_news_newsapi", "_get_news_yfinance"):
             monkeypatch.setattr(data_loader, f, lambda *a, **k: [])
         assert data_loader.get_news("005930.KS", "삼성전자", 9.0) == []
+
+
+class TestSearchFallbackChain:
+    """v5.29: 무료 키 검색 미지원은 고장이 아니라 '미지원' — Groq 브라우저 검색으로 넘어간다."""
+    LIMIT0 = '{"error":{"code":429,"message":"You exceeded your current quota ... limit: 0, model: gemini-3.6-flash"}}'
+
+    def test_gemini_free_block_then_groq_browser(self, monkeypatch):
+        import observability as obs
+        ai = _reset_ai(monkeypatch)
+        obs.health._counts.clear()
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        def post(url, json=None, **k):
+            if "generativelanguage" in url:
+                return _Resp(429, text=self.LIMIT0)
+            assert json["tools"] == [{"type": "browser_search"}]
+            return _Resp(200, {"choices": [{"message": {"content": "코스피 상승 마감",
+                "executed_tools": [{"search_results": {"results": [
+                    {"title": "기사", "url": "https://x"}]}}]}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        text, src = ai.call_gemini_search("q")
+        assert text == "코스피 상승 마감" and src == [("기사", "https://x")]
+        assert "gemini" in ai._SEARCH_UNSUPPORTED
+        assert ai.AI_STATUS["search"]["fail"] == 0           # 미지원은 실패로 안 셈
+        assert "AI-검색" in obs.health.get_source_health()
+        assert obs.health.get_source_health()["AI-검색"]["실패"] == 0
+
+    def test_both_unsupported_no_failure_no_retry(self, monkeypatch):
+        import observability as obs
+        ai = _reset_ai(monkeypatch)
+        obs.health._counts.clear()
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        calls = []
+        def post(url, json=None, **k):
+            calls.append(url)
+            if "generativelanguage" in url:
+                return _Resp(429, text=self.LIMIT0)
+            return _Resp(400, text='{"error":{"message":"browser_search tool is not available on the free plan"}}')
+        monkeypatch.setattr(ai.requests, "post", post)
+        assert ai.call_gemini_search("q") == ("", [])
+        n = len(calls)
+        assert ai.call_gemini_search("q2") == ("", [])
+        assert len(calls) == n                               # 미지원 판정 후엔 재시도 안 함
+        assert "미지원" in ai.search_status()
+        assert "AI-검색" not in obs.health.get_source_health()   # 3일 연속 실패 경고 대상 아님
+
+    def test_real_quota_exhaustion_is_failure(self, monkeypatch):
+        ai = _reset_ai(monkeypatch, groq=False)
+        monkeypatch.setattr(ai.time, "sleep", lambda s: None)   # 재시도 대기 생략
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        monkeypatch.setattr(ai.requests, "post", lambda *a, **k: _Resp(
+            429, text='{"error":{"message":"Resource exhausted, limit: 500 per day"}}'))
+        assert ai.call_gemini_search("q") == ("", [])
+        assert ai.AI_STATUS["search"]["fail"] >= 1
+        assert "실패" in ai.search_status()
