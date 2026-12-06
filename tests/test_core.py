@@ -248,10 +248,10 @@ class TestPerformanceTracker:
 
             def mock_price(ticker, period="3mo"):
                 dates = pd.date_range(datetime.now() - timedelta(days=10), periods=10, tz=KST)
-                # v5.25: 지정가(70000)까지 하락해 '체결'된 뒤 목표(78400) 도달하는 흐름.
-                # (체결되지 않으면 미체결로 분류되는 것이 정상 동작)
+                # v5.27: 신호일(5일 전) 다음 날 지정가(70000) 체결 → 1차 목표(+12%=78400)
+                #        절반 익절 → 고점 대비 -8% 트레일링으로 나머지 청산 = 최종 승
                 close = pd.Series([72000, 71000, 70500, 71000, 72000,
-                                   73000, 68000, 75000, 79000, 80000], index=dates)
+                                   73000, 69000, 80000, 76000, 72000], index=dates)
                 return pd.DataFrame({"Close": close, "High": close * 1.01, "Low": close * 0.99}, index=dates)
 
             통계 = pt.grade_pending_signals(mock_price)
@@ -513,7 +513,8 @@ class TestGradingAccuracy:
 
     def test_pending_not_graded_early(self):
         """보유 기간이 남았고 목표·손절 미도달이면 성급히 채점하지 않는다."""
-        s = self._grade([100, 99, 101, 102, 103] + [103] * 10, 경과=5)
+        # 신호 후 5거래일: 진입가(100) 체결 → 목표·손절 미도달 → 21일 보유기한 전
+        s = self._grade([103] * 10 + [100, 99, 101, 102, 103], 경과=5)
         assert s["상태"] == "보유중"
 
     def test_grading_version_tagged(self):
@@ -558,3 +559,168 @@ class TestLegacyMigration:
             for p in (pt._log_path(), legacy_p):
                 if os.path.exists(p):
                     os.remove(p)
+
+
+# ═══════════════════════════════════════════════════════════
+# 12. v5.27 채점 엔진 (리포트 매매계획 재현 · 중복 · 게이트 · NaN)
+# ═══════════════════════════════════════════════════════════
+def _bars(closes, opens=None, low_mult=0.995, high_mult=1.005):
+    import pandas as pd
+    idx = pd.date_range("2026-10-01", periods=len(closes))
+    c = pd.Series(closes, index=idx, dtype=float)
+    o = pd.Series(opens if opens else closes, index=idx, dtype=float)
+    return pd.DataFrame({"Open": o, "High": c * high_mult, "Low": c * low_mult, "Close": c})
+
+
+class TestSimulateTrade:
+    PLAN = {"stop_pct": -5, "t1_pct": 12, "t2_pct": 25, "trail_pct": 8,
+            "hold_bars": 21, "order_bars": 3, "split": True}
+
+    def test_split_exit_t1_then_trailing(self):
+        from performance_tracker import simulate_trade
+        # 체결 100 → 113(1차 절반 +12%) → 고점 113.6 대비 -8%(104.5) 이탈 시 나머지 청산
+        r = simulate_trade(_bars([100, 105, 113, 110, 104]), 100, self.PLAN)
+        assert r["상태"] == "청산" and r["사유"] == "트레일링"
+        assert abs(r["수익률"] - (0.5 * 12 + 0.5 * 4)) < 0.01
+
+    def test_breakeven_floor_after_t1(self):
+        from performance_tracker import simulate_trade
+        # 1차 익절 후 본전(100) 아래로 떨어지면 나머지는 본전 근처에서 정리 → 승
+        r = simulate_trade(_bars([100, 113, 99]), 100, self.PLAN)
+        assert r["수익률"] > 0
+
+    def test_t2_full_exit(self):
+        from performance_tracker import simulate_trade
+        r = simulate_trade(_bars([100, 113, 120, 126]), 100, self.PLAN)
+        assert r["사유"] == "2차목표" and abs(r["수익률"] - 18.5) < 0.01
+
+    def test_gap_down_fill_at_open(self):
+        from performance_tracker import simulate_trade
+        # 시가 95로 갭하락 → 진입가 100이 아니라 95에 체결
+        r = simulate_trade(_bars([96, 100] + [100] * 25, opens=[95, 100] + [100] * 25),
+                           100, self.PLAN)
+        assert r["사유"] == "기한청산" and r["수익률"] > 5
+
+    def test_order_expires(self):
+        from performance_tracker import simulate_trade
+        r = simulate_trade(_bars([105, 106, 107, 99]), 100, self.PLAN)
+        assert r["상태"] == "미체결"   # 3거래일 안에 안 내려옴 (4일째 하락은 무효)
+
+    def test_momentum_single_target(self):
+        from performance_tracker import simulate_trade
+        plan = {"stop_pct": -2.5, "t1_pct": 5, "t2_pct": None, "trail_pct": 3,
+                "hold_bars": 2, "order_bars": 1, "split": False}
+        assert simulate_trade(_bars([100, 106]), 100, plan)["사유"] == "익절"
+        assert simulate_trade(_bars([100, 97]), 100, plan)["사유"] == "손절"
+
+    def test_nan_rows_dropped(self):
+        """마지막 봉 종가가 NaN(장중 미완성)이어도 수익률이 nan이 되면 안 된다."""
+        import math, pandas as pd
+        from performance_tracker import _bars_after
+        df = _bars([100] * 25 + [float("nan")])
+        b = _bars_after(df, "2026-09-30")
+        assert not b["Close"].isna().any()
+
+
+class TestDuplicatesAndGate:
+    def _setup(self, name):
+        import os
+        import performance_tracker as pt
+        pt._LOG_FILENAME = name
+        if os.path.exists(pt._log_path()):
+            os.remove(pt._log_path())
+        return pt
+
+    def _cleanup(self, pt):
+        import os
+        if os.path.exists(pt._log_path()):
+            os.remove(pt._log_path())
+
+    def test_record_skips_while_holding(self):
+        pt = self._setup("t_dup_rec.json")
+        try:
+            pt._save_log({"signals": [{"id": "a", "날짜": "2026-11-01", "ticker": "META",
+                          "전략": "안정", "상태": "보유중"}]})
+            n = pt.record_signals([{"ticker": "META", "진입가": 1, "목표가": 2, "손절가": 0.9}], "안정")
+            assert n == 0     # 이미 보유중 → 새 거래로 기록하지 않음
+        finally:
+            self._cleanup(pt)
+
+    def test_mark_duplicates_history(self):
+        import performance_tracker as pt
+        sigs = [
+            {"ticker": "A", "전략": "안정", "날짜": "2026-10-01", "상태": "채점완료", "청산일": "2026-10-20"},
+            {"ticker": "A", "전략": "안정", "날짜": "2026-10-05", "상태": "채점완료", "청산일": "2026-10-21"},
+            {"ticker": "A", "전략": "안정", "날짜": "2026-10-25", "상태": "채점완료", "청산일": "2026-11-05"},
+        ]
+        assert pt._mark_duplicates(sigs) == 1
+        assert [s["상태"] for s in sigs] == ["채점완료", "중복", "채점완료"]
+
+    def test_gate_observation_mode(self):
+        pt = self._setup("t_gate.json")
+        try:
+            sigs = [{"id": f"x{i}", "날짜": "2026-10-01", "ticker": f"T{i}", "전략": "모멘텀",
+                     "상태": "채점완료", "채점버전": pt.GRADING_VERSION,
+                     "청산일": f"2026-10-{i % 28 + 1:02d}", "수익률": -3.0 if i % 4 else 4.0}
+                    for i in range(30)]
+            pt._save_log({"signals": sigs})
+            g = pt.get_strategy_gate("모멘텀", {})
+            assert g["상태"] == "관찰" and g["평균"] < 0
+            assert "관찰 모드" in pt.format_gate_warning(g, "모멘텀 전략")
+            assert pt.get_strategy_gate("모멘텀", {"PERF_GATE_ENABLED": 0})["상태"] == "정상"
+        finally:
+            self._cleanup(pt)
+
+    def test_gate_insufficient_data(self):
+        pt = self._setup("t_gate2.json")
+        try:
+            pt._save_log({"signals": []})
+            assert pt.get_strategy_gate("안정", {})["상태"] == "데이터부족"
+        finally:
+            self._cleanup(pt)
+
+    def test_summary_ignores_nan(self):
+        pt = self._setup("t_nan.json")
+        try:
+            pt._save_log({"signals": [
+                {"id": "a", "날짜": "2099-01-01", "ticker": "A", "전략": "안정", "상태": "채점완료",
+                 "채점버전": pt.GRADING_VERSION, "청산일": "2099-01-02", "수익률": 10.0, "결과": "승"},
+                {"id": "b", "날짜": "2099-01-01", "ticker": "B", "전략": "안정", "상태": "채점완료",
+                 "채점버전": pt.GRADING_VERSION, "청산일": "2099-01-02", "수익률": float("nan"), "결과": "중립"},
+            ]})
+            s = pt.get_performance_summary(최근일수=36500)
+            assert s["안정"]["평균수익률"] == 10.0    # NaN 때문에 평균이 nan 되던 버그 방지
+        finally:
+            self._cleanup(pt)
+
+
+class TestRegradeOldVersion:
+    def test_v526_records_regraded(self):
+        """구 채점기준(v5.26) 기록은 가격 데이터로 새 기준에 맞게 재채점된다."""
+        import os, pandas as pd
+        from datetime import datetime, timedelta
+        from zoneinfo import ZoneInfo
+        import performance_tracker as pt
+        KST = ZoneInfo("Asia/Seoul")
+        pt._LOG_FILENAME = "t_regrade.json"
+        try:
+            발생 = (datetime.now(KST) - timedelta(days=40)).strftime("%Y-%m-%d")
+            pt._save_log({"signals": [{
+                "id": "x", "날짜": 발생, "ticker": "T", "name": "t", "market": "KR",
+                "전략": "안정", "진입가": 100, "목표가": 125, "손절가": 95,
+                "보유상한일": 30, "상태": "채점완료", "결과": "패", "수익률": -6.0,
+                "채점일": "2026-11-01", "채점버전": "v5.26"}]})
+
+            def mp(t, period="1y"):
+                d = pd.date_range(datetime.now() - timedelta(days=35), periods=30, tz=KST)
+                c = pd.Series([100, 105, 113, 115, 116] + [116] * 25, index=d)
+                return pd.DataFrame({"Close": c, "High": c * 1.005, "Low": c * 0.995}, index=d)
+
+            st = pt.grade_pending_signals(mp, {})
+            s = pt._load_log()["signals"][0]
+            assert st["재채점"] == 1 and s["채점버전"] == pt.GRADING_VERSION
+            assert s["결과"] == "승"           # 1차 익절 + 기한청산
+            assert st["알림"] == []             # 재채점은 알림 폭탄을 만들지 않음
+        finally:
+            if os.path.exists(pt._log_path()):
+                os.remove(pt._log_path())
