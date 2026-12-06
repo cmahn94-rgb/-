@@ -25,7 +25,7 @@ jobs:
           python-version: '3.11'
 
       - name: Install requests
-        run: pip install requests
+        run: pip install requests python-dotenv   # v5.28: ai_analyst(모델 자동 선택) 사용
 
       - name: Run key diagnostics
         env:
