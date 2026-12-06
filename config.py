@@ -142,6 +142,7 @@ def validate_settings(settings: dict) -> list:
         ("PERF_GATE_LOOKBACK", 5, 500,  30,  "성과 게이트 판단 건수"),
         ("PERF_GATE_MIN_TRADES", 5, 500, 20, "성과 게이트 최소 건수"),
         ("ENTRY_ORDER_VALID_DAYS", 1, 20, 3,  "지정가 주문 유효 거래일"),
+        ("AI_NEWS_SEARCH_MAX", 0, 20, 4,      "AI 검색 뉴스 실행당 최대 건수"),
     ]
 
     for 키, 최소, 최대, 기본, 설명 in 규칙:

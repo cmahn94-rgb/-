@@ -1,30 +1,34 @@
 """
-ai_analyst.py — AI 시장 해석 모듈 (Groq 1순위 / Gemini 폴백)
-=============================================================
+ai_analyst.py — AI 시장 해석·뉴스 모듈 (Groq 1순위 / Gemini 폴백 / Gemini 검색)
+=============================================================================
 이 파일이 하는 일:
-  1) get_ai_market_commentary()  — 시장 코멘트 생성
-  2) get_ai_signal_reasons_batch() — 종목별 신호 이유 생성
-  3) translate_to_korean_one_line_batch() — 영어 뉴스 번역
+  1) get_market_news_briefing()        — 오늘 시장 핵심 이슈 3개 (AI 검색 → 실패 시 RSS+AI)
+  2) get_ai_market_commentary()        — 시장 코멘트 생성
+  3) get_ai_signal_reasons_batch()     — 종목별 신호 이유 한 줄
+  4) translate_to_korean_one_line_batch() — 영어 뉴스 번역
+  5) search_stock_news()               — [v5.28] 신호 종목 뉴스를 AI가 구글 검색으로 수집
+  6) curate_stock_news_batch()         — [v5.28] 뉴스 후보를 AI가 골라 한국어·호재/악재·핵심 정리
 
-[v4 핵심 변경: Groq 1순위 전환]
-  기존: Gemini 호출 → 429 재시도(1+2초 낭비) → Groq 폴백
-  변경: Groq 먼저 호출 → 실패 시 Gemini 폴백
-
-  이유:
-  - 로그에서 매 호출마다 Gemini 429 → Groq 폴백이 반복됨
-  - Groq 무료 티어: 분당 30회, 일 14,400회 (Gemini의 2배)
-  - llama-3.3-70b-versatile 품질이 번역·요약에 충분함
-  - Groq 1순위로 바꾸면 매 호출당 3초 절약
-
-  Groq 키 없으면 자동으로 Gemini 사용 (하위 호환 유지)
-  시장 브리핑(실시간 검색)은 Google Search가 필요하므로 Gemini 유지
+[v5.28 핵심 변경: 모델 자동 선택 + 생각량 제어 + 실패 가시화]
+  - 기존: llama-3.3-70b(2026-08-16 종료)와 gemini-2.5-flash(퇴역 단계)를 코드에
+    하나씩 박아둬서, 모델이 꺼지자 AI 기능이 몇 달간 경고 없이 사라졌다.
+  - 변경: 선호 모델 목록을 두고, 실행마다 '사용 가능 모델 목록'을 조회해
+    살아있는 첫 모델을 쓴다. 404(모델 종료)면 다음 모델로 자동 전환.
+    현재 기본: Groq openai/gpt-oss-120b → Gemini gemini-3.8-flash
+              검색은 무료 티어에서 되는 gemini-2.5-flash-lite 우선.
+  - 새 모델은 '생각하는 모델'이라 생각 토큰도 출력 한도에서 깎인다.
+    생각량을 low로 고정하고 출력 한도를 넉넉히(2048+) 줘서 빈 답·잘린 답을 막는다.
+  - 호출 결과를 AI_STATUS와 observability 헬스에 기록 → 전부 실패하면
+    리포트에 안내, 3일 연속 실패하면 텔레그램 경고.
 
 [필요 환경변수]
   GROQ_API_KEY    — 1순위 (https://console.groq.com, 무료)
-  GEMINI_API_KEY  — 폴백 (https://aistudio.google.com)
+  GEMINI_API_KEY  — 폴백 + 구글 검색 (https://aistudio.google.com)
+  (선택) AI_GROQ_MODELS / AI_GEMINI_MODELS / AI_SEARCH_MODELS — 쉼표로 선호 모델 덮어쓰기
 """
 
 import os
+import re
 import json
 import time
 import requests
@@ -32,135 +36,376 @@ from dotenv import load_dotenv
 
 
 _GEMINI_API_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-_GEMINI_MODEL   = "gemini-2.5-flash"
-_MODEL          = _GEMINI_MODEL  # 하위 호환용 별칭
-
-_GROQ_MODEL     = "llama-3.3-70b-versatile"
 _GROQ_API_URL   = "https://api.groq.com/openai/v1/chat/completions"
+_GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
+
+# ════════════════════════════════════════════════════════════════
+# [v5.28] 모델 선호 목록 + 자동 선택
+# ════════════════════════════════════════════════════════════════
+# [중학생 설명]
+# AI 회사들은 몇 달마다 옛 모델을 꺼버린다. 예전엔 모델 이름을 코드에
+# 한 개만 적어둬서, 그 모델이 꺼지면 AI 기능이 몇 달씩 조용히 죽어 있었다
+# (실제로 llama-3.3-70b는 2026-08-16 종료, gemini-2.5-flash도 퇴역 단계).
+# 이제는 '좋아하는 순서대로' 여러 개를 적어두고, 실행할 때마다 회사에
+# "지금 쓸 수 있는 모델 목록"을 물어봐서 살아있는 것 중 첫 번째를 쓴다.
+# 목록을 바꾸고 싶으면 GitHub Secrets/환경변수로 덮어쓸 수 있다:
+#   AI_GROQ_MODELS="모델1,모델2"  AI_GEMINI_MODELS="..."  AI_SEARCH_MODELS="..."
+_GROQ_PREFS_DEFAULT = [
+    "openai/gpt-oss-120b",      # Groq 공식 권장 대체 (무료: 1,000회/일)
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+]
+_GEMINI_TEXT_PREFS_DEFAULT = [  # 문장 생성용 (무료 티어 최신 Flash 순)
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+]
+_GEMINI_SEARCH_PREFS_DEFAULT = [  # 구글 검색 연동용
+    # 무료 티어에서 검색 연동이 되는 건 2.5 계열뿐 (3.x 검색은 유료 전용).
+    # 유료 키라면 아래 3.x가 이어서 시도된다.
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+]
+
+# 하위 호환용 별칭 (다른 파일이 이름을 참조할 수 있음)
+_GEMINI_MODEL = _GEMINI_TEXT_PREFS_DEFAULT[0]
+_MODEL        = _GEMINI_MODEL
+_GROQ_MODEL   = _GROQ_PREFS_DEFAULT[0]
 
 # 배치 최대 크기
 BATCH_SIZE = 10
 
-# Gemini 재시도 설정 (폴백용이므로 1회만 재시도)
+# Gemini 재시도 설정 (429·503 일시 오류용)
 MAX_RETRIES = 1
 BASE_DELAY  = 1
 
+# 생각(reasoning) 토큰까지 포함한 출력 한도의 최소값.
+# 새 모델은 생각 토큰도 출력 한도에서 깎이므로, 예전처럼 300으로 두면
+# 생각만 하다 빈 답·잘린 답이 나온다(리포트 뉴스가 문장 중간에 끊기던 원인).
+_MIN_OUTPUT_TOKENS = 2048
+
+
+def _prefs(env_key: str, default: list) -> list:
+    """환경변수(쉼표 구분)가 있으면 그 순서, 없으면 기본 선호 목록."""
+    v = os.getenv(env_key, "").strip()
+    return [m.strip() for m in v.split(",") if m.strip()] if v else list(default)
+
+
+# ── 실행 중 AI 상태 (헬스 체크·리포트 안내용) ─────────────────
+# provider별 성공/실패 횟수, 마지막 오류, 실제로 쓴 모델
+AI_STATUS: dict = {
+    p: {"ok": 0, "fail": 0, "last_err": "", "model": None}
+    for p in ("groq", "gemini", "search")
+}
+_DEAD_MODELS: set = set()          # 이번 실행에서 404 등으로 죽은 것으로 확인된 모델
+_AVAILABLE: dict = {}              # provider → 사용 가능 모델 id 집합 (None=조회 실패)
+_ANNOUNCED = False                 # 선택된 모델을 로그에 1회만 출력
+
+
+def _record(provider: str, ok: bool, model: str = "", err: str = ""):
+    """AI 호출 결과를 상태표와 observability 헬스에 기록한다."""
+    s = AI_STATUS[provider]
+    if ok:
+        s["ok"] += 1
+        s["model"] = model
+    else:
+        s["fail"] += 1
+        if err:
+            s["last_err"] = f"{model}: {err}"[:120]
+    try:
+        from observability import health
+        name = {"groq": "AI-Groq", "gemini": "AI-Gemini", "search": "AI-검색"}[provider]
+        health.record(name, ok=ok, detail="" if ok else f"{model} {err}"[:80])
+    except Exception:
+        pass
+
+
+def _list_available(provider: str) -> set | None:
+    """
+    회사 API에 '지금 쓸 수 있는 모델 목록'을 물어본다. (실행당 1회, 캐시)
+    실패하면 None → 선호 목록을 그대로 순서대로 시도한다.
+    """
+    if provider in _AVAILABLE:
+        return _AVAILABLE[provider]
+    ids = None
+    try:
+        if provider == "groq":
+            key = os.getenv("GROQ_API_KEY", "")
+            if key:
+                r = requests.get(_GROQ_MODELS_URL, timeout=10,
+                                 headers={"Authorization": f"Bearer {key}"})
+                if r.status_code == 200:
+                    ids = {m.get("id") for m in r.json().get("data", []) if m.get("id")}
+        else:
+            key = os.getenv("GEMINI_API_KEY", "")
+            if key:
+                ids, token = set(), ""
+                for _ in range(5):   # 페이지 넘김 (최대 5페이지)
+                    params = {"pageSize": 1000}
+                    if token:
+                        params["pageToken"] = token
+                    r = requests.get(_GEMINI_API_URL, params=params, timeout=10,
+                                     headers={"x-goog-api-key": key})
+                    if r.status_code != 200:
+                        ids = None
+                        break
+                    j = r.json()
+                    for m in j.get("models", []):
+                        if "generateContent" in (m.get("supportedGenerationMethods") or []):
+                            ids.add(m.get("name", "").replace("models/", ""))
+                    token = j.get("nextPageToken", "")
+                    if not token:
+                        break
+    except Exception:
+        ids = None
+    _AVAILABLE[provider] = ids if ids else None
+    return _AVAILABLE[provider]
+
+
+def _candidates(provider: str, prefs: list) -> list:
+    """선호 목록 중 '살아있는' 모델만 순서대로. 목록 조회 실패 시 선호 목록 그대로."""
+    avail = _list_available("groq" if provider == "groq" else "gemini")
+    out = [m for m in prefs if m not in _DEAD_MODELS and (avail is None or m in avail)]
+    if not out and avail is not None:
+        # 선호 모델이 하나도 목록에 없으면(이름 변경 등) 경고 후 선호 목록 그대로 시도
+        print(f"  ⚠️ [{provider}] 선호 모델이 사용 가능 목록에 없음 — 선호 목록으로 시도")
+        out = [m for m in prefs if m not in _DEAD_MODELS]
+    return out
+
+
+def announce_models():
+    """이번 실행에서 실제로 쓸 모델을 로그에 1회 출력 (운영자가 바로 확인)."""
+    global _ANNOUNCED
+    if _ANNOUNCED:
+        return
+    _ANNOUNCED = True
+    g = _candidates("groq", _prefs("AI_GROQ_MODELS", _GROQ_PREFS_DEFAULT)) if os.getenv("GROQ_API_KEY") else []
+    t = _candidates("gemini", _prefs("AI_GEMINI_MODELS", _GEMINI_TEXT_PREFS_DEFAULT)) if os.getenv("GEMINI_API_KEY") else []
+    s = _candidates("search", _prefs("AI_SEARCH_MODELS", _GEMINI_SEARCH_PREFS_DEFAULT)) if os.getenv("GEMINI_API_KEY") else []
+    print(f"  🤖 AI 모델 선택: Groq={g[0] if g else '없음'} | "
+          f"Gemini={t[0] if t else '없음'} | 검색={s[0] if s else '없음'}")
+
+
+def _is_model_gone(status: int, body: str) -> bool:
+    """모델이 종료·미존재라서 실패한 건지 (→ 다음 모델로 넘어가야 함)."""
+    b = (body or "").lower()
+    return status == 404 or "model_not_found" in b or "decommissioned" in b \
+        or "not found" in b or "is not supported" in b or "deprecated" in b
+
+
 # ─────────────────────────────────────────
-# Groq API (Gemini 429 폴백)
+# Groq API (1순위)
 # ─────────────────────────────────────────
 
 def _call_groq(prompt: str, max_tokens: int = 500) -> str:
     """
-    Groq API로 텍스트를 생성한다. (v4부터 1순위)
+    Groq API로 텍스트를 생성한다. (1순위)
 
     [중학생 설명]
-    Groq는 무료 AI API로, Gemini보다 한도가 2배 넉넉하다.
-    분당 30회, 일 14,400회 무료.
-    llama-3.3-70b-versatile 모델을 사용한다.
-
-    API 키 발급: https://console.groq.com (무료, 이메일만 필요)
-    GitHub Secrets에 GROQ_API_KEY로 등록
+    Groq는 무료 AI API다(gpt-oss-120b 기준 분당 30회·하루 1,000회).
+    새 모델은 '생각하는 모델'이라, 생각을 짧게(low) 하라고 지시하고
+    출력 한도를 넉넉히 줘야 빈 답이 안 나온다.
     """
     load_dotenv()
     api_key = os.getenv("GROQ_API_KEY", "")
     if not api_key:
         return ""
+    announce_models()
 
-    try:
-        resp = requests.post(
-            _GROQ_API_URL,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type":  "application/json",
-            },
-            json={
-                "model":       _GROQ_MODEL,
-                "messages":    [{"role": "user", "content": prompt}],
-                "max_tokens":  max_tokens,
-                "temperature": 0.3,
-            },
-            timeout=20,
-        )
-        if resp.status_code == 429:
-            # Groq도 한도 초과 시 Gemini로 넘어감 (드문 경우)
-            return ""
+    for model in _candidates("groq", _prefs("AI_GROQ_MODELS", _GROQ_PREFS_DEFAULT)):
+        body = {
+            "model":       model,
+            "messages":    [{"role": "user", "content": prompt}],
+            # Groq 무료 한도는 분당 8천 토큰(요청한 출력 한도도 계산될 수 있음) →
+            # 생각량 low 전제로 Gemini보다 작게 잡는다 (최소 1024)
+            "max_completion_tokens": max(1024, max_tokens * 2),
+            "temperature": 0.3,
+        }
+        if model.startswith("openai/gpt-oss"):
+            body["reasoning_effort"] = "low"
+            body["include_reasoning"] = False
+        elif model.startswith("qwen/"):
+            body["reasoning_effort"] = "none"
+        for attempt in range(2):
+            try:
+                resp = requests.post(
+                    _GROQ_API_URL, json=body, timeout=30,
+                    headers={"Authorization": f"Bearer {api_key}",
+                             "Content-Type": "application/json"},
+                )
+            except Exception as e:
+                _record("groq", False, model, type(e).__name__)
+                return ""
+            if resp.status_code == 200:
+                try:
+                    text = resp.json()["choices"][0]["message"].get("content") or ""
+                except Exception:
+                    text = ""
+                text = re.sub(r"<think>.*?</think>", "", text, flags=re.S).strip()
+                if text:
+                    _record("groq", True, model)
+                    return text
+                _record("groq", False, model, "빈 응답")
+                break
+            err = resp.text[:200]
+            if resp.status_code == 400 and attempt == 0 and \
+                    ("reasoning" in err.lower() or "include_reasoning" in err.lower()):
+                # 생각량 파라미터를 지원하지 않는 모델 → 빼고 한 번 더
+                body.pop("reasoning_effort", None)
+                body.pop("include_reasoning", None)
+                continue
+            if _is_model_gone(resp.status_code, err):
+                _DEAD_MODELS.add(model)
+                _record("groq", False, model, f"HTTP {resp.status_code} 모델 종료/없음")
+                break                  # 다음 모델로
+            _record("groq", False, model, f"HTTP {resp.status_code}")
+            return ""                  # 429(한도)·5xx → Gemini 폴백에 맡김
+    return ""
+
+
+# ─────────────────────────────────────────
+# Gemini API (2순위 + 구글 검색)
+# ─────────────────────────────────────────
+
+def _gemini_generate(model: str, user_content: str, system_prompt: str = "",
+                     max_tokens: int = 300, search: bool = False):
+    """
+    Gemini 한 모델에 1회 요청. 반환: (status, 텍스트, candidate dict, 오류문자열)
+
+    생각량: Gemini 3.x는 thinkingLevel=low, 2.5는 thinkingBudget=0.
+    지원하지 않는다고 400이 오면 생각 설정을 빼고 다시 시도한다.
+    """
+    api_key = os.getenv("GEMINI_API_KEY", "")
+    gen = {"maxOutputTokens": max(_MIN_OUTPUT_TOKENS, max_tokens * 4)}
+    if model.startswith("gemini-3") or model.startswith("gemini-4"):
+        gen["thinkingConfig"] = {"thinkingLevel": "low"}
+    elif model.startswith("gemini-2.5"):
+        gen["thinkingConfig"] = {"thinkingBudget": 0}
+    payload = {"contents": [{"role": "user", "parts": [{"text": user_content}]}],
+               "generationConfig": gen}
+    if system_prompt:
+        payload["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    if search:
+        payload["tools"] = [{"google_search": {}}]
+    url = f"{_GEMINI_API_URL}/{model}:generateContent"
+    headers = {"x-goog-api-key": api_key, "content-type": "application/json"}
+
+    for attempt in range(3):
+        try:
+            resp = requests.post(url, headers=headers, json=payload, timeout=40)
+        except Exception as e:
+            return 0, "", {}, type(e).__name__
+        if resp.status_code == 400 and "thinking" in resp.text.lower() and "thinkingConfig" in gen:
+            gen.pop("thinkingConfig", None)       # 생각 설정 미지원 모델 → 빼고 재시도
+            continue
+        if resp.status_code in (429, 503) and attempt < MAX_RETRIES:
+            time.sleep(BASE_DELAY * (2 ** attempt))
+            continue
         if resp.status_code != 200:
-            return ""
-        return resp.json()["choices"][0]["message"]["content"].strip()
-    except Exception:
-        return ""
+            return resp.status_code, "", {}, resp.text[:200]
+        try:
+            cand = (resp.json().get("candidates") or [{}])[0]
+        except Exception:
+            return 200, "", {}, "JSON 파싱 실패"
+        parts = (cand.get("content") or {}).get("parts") or []
+        # thought=True 파트(생각 과정)는 버리고 실제 답만
+        text = " ".join(p.get("text", "") for p in parts
+                        if isinstance(p.get("text"), str) and not p.get("thought")).strip()
+        if not text:
+            return 200, "", cand, f"빈 응답(finish={cand.get('finishReason')})"
+        return 200, text, cand, ""
+    return 0, "", {}, "재시도 초과"
 
 
 def _call_gemini_direct(system_prompt: str, user_content: str, max_output_tokens: int = 300) -> str:
+    """Gemini 문장 생성 (선호 목록 순서로 살아있는 모델 시도)."""
+    load_dotenv()
+    if not os.getenv("GEMINI_API_KEY"):
+        return ""
+    announce_models()
+    for model in _candidates("gemini", _prefs("AI_GEMINI_MODELS", _GEMINI_TEXT_PREFS_DEFAULT)):
+        status, text, _, err = _gemini_generate(model, user_content, system_prompt,
+                                                max_output_tokens)
+        if text:
+            _record("gemini", True, model)
+            return text
+        if _is_model_gone(status, err):
+            _DEAD_MODELS.add(model)
+            _record("gemini", False, model, f"HTTP {status} 모델 종료/없음")
+            continue
+        _record("gemini", False, model, f"HTTP {status} {err[:60]}")
+        if status in (429, 403):
+            return ""          # 한도·권한 문제는 다른 모델도 같은 결과일 가능성 큼
+        # 빈 응답 등은 다음 모델 시도
+    return ""
+
+
+def call_gemini_search(prompt: str, max_tokens: int = 600) -> tuple[str, list]:
     """
-    Gemini API 직접 호출 (내부용). _call_ai()의 폴백으로 사용.
+    구글 검색 연동(Grounding)으로 '실시간 웹 검색 + 요약'을 한다. (v5.28 공용)
+
+    반환: (답변 텍스트, [(출처 제목, URL), ...])  실패 시 ("", [])
+
+    [중학생 설명]
+    일반 AI는 학습 이후 소식을 모른다. 검색 연동을 켜면 AI가 구글 검색을
+    직접 해보고 답한다. 무료 티어에선 2.5 계열 모델만 검색이 되므로
+    선호 목록 맨 앞에 둔다. 검색이 안 되면 빈 값 → 호출한 쪽이 RSS로 대신한다.
     """
     load_dotenv()
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        return ""
-
-    headers = {
-        "x-goog-api-key": api_key,
-        "content-type":   "application/json",
-    }
-    url = f"{_GEMINI_API_URL}/{_GEMINI_MODEL}:generateContent"
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": [{"role": "user", "parts": [{"text": user_content}]}],
-        "generationConfig": {"maxOutputTokens": max_output_tokens},
-    }
-
-    for attempt in range(MAX_RETRIES + 1):
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=25)
-            if resp.status_code in (429, 503):
-                if attempt < MAX_RETRIES:
-                    time.sleep(BASE_DELAY * (2 ** attempt))
-                    continue
-                return ""
-            resp.raise_for_status()
-            data       = resp.json()
-            candidates = data.get("candidates") or []
-            if not candidates:
-                return ""
-            parts = candidates[0].get("content", {}).get("parts", [])
-            if not parts:
-                return ""
-            text = parts[0].get("text")
-            return text.strip() if isinstance(text, str) else ""
-        except requests.exceptions.Timeout:
-            if attempt < MAX_RETRIES:
-                time.sleep(BASE_DELAY * (2 ** attempt))
-                continue
-            return ""
-        except Exception:
-            return ""
-    return ""
+    if not os.getenv("GEMINI_API_KEY"):
+        return "", []
+    announce_models()
+    for model in _candidates("search", _prefs("AI_SEARCH_MODELS", _GEMINI_SEARCH_PREFS_DEFAULT)):
+        status, text, cand, err = _gemini_generate(model, prompt, "", max_tokens, search=True)
+        if text:
+            chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
+            src = [(c["web"].get("title", ""), c["web"].get("uri", ""))
+                   for c in chunks if c.get("web")]
+            _record("search", True, model)
+            return text, src
+        if _is_model_gone(status, err):
+            _DEAD_MODELS.add(model)
+            _record("search", False, model, f"HTTP {status} 모델 종료/없음")
+            continue
+        _record("search", False, model, f"HTTP {status} {err[:60]}")
+        # 429(검색 한도)는 다음 모델의 별도 한도로 넘어가 본다
+    return "", []
 
 
 def _call_ai(system_prompt: str, user_content: str, max_tokens: int = 300) -> str:
     """
     AI API 통합 진입점. Groq 1순위 → Gemini 폴백.
-
-    [중학생 설명]
-    Groq(무료 AI)를 먼저 시도하고, Groq 키가 없거나 실패하면
-    Gemini로 넘어간다. 로그에서 매번 Gemini 429가 뜨던 문제를
-    이 구조로 해결한다: 처음부터 Groq를 쓰면 429가 안 난다.
+    두 회사 모두 모델 자동 선택 + 생각량 제어가 적용된다.
     """
-    # 1순위: Groq
     full_prompt = system_prompt + "\n\n" + user_content
     result = _call_groq(full_prompt, max_tokens=max_tokens)
     if result:
         return result
+    return _call_gemini_direct(system_prompt, user_content, max_output_tokens=max_tokens)
 
-    # 폴백: Gemini
-    result = _call_gemini_direct(system_prompt, user_content, max_output_tokens=max_tokens)
-    if result:
-        return result
 
-    return ""
+def get_ai_status_line() -> str:
+    """
+    이번 실행에서 AI가 전부 실패했으면 리포트에 넣을 안내 1줄. 정상이면 빈 문자열.
 
+    [중학생 설명]
+    예전엔 AI가 실패하면 해당 줄이 그냥 사라져서 '원래 없는 건지, 고장인지'
+    알 수 없었다. 이제는 전부 실패한 날 그 사실과 이유를 리포트에 적는다.
+    """
+    g, m = AI_STATUS["groq"], AI_STATUS["gemini"]
+    tried = g["ok"] + g["fail"] + m["ok"] + m["fail"]
+    if tried == 0 or g["ok"] + m["ok"] > 0:
+        return ""
+    이유 = " / ".join(x for x in (g["last_err"], m["last_err"]) if x) or "원인 미상"
+    return (f"⚠️ *AI 해설 생략* — 이번 실행에서 AI 호출이 모두 실패했습니다.\n"
+            f"   ({이유[:150]})\n"
+            f"   신호·점수 계산은 AI와 무관하게 정상 동작합니다.\n")
 
 
 # 번역 결과 캐시: 같은 문장은 API 재호출 없이 재사용
@@ -189,149 +434,91 @@ def _call_gemini(system_prompt: str, user_content: str, max_output_tokens: int =
 # 시장 주요 뉴스 브리핑 (알림 최상단 표시)
 # ─────────────────────────────────────────
 
+def _format_briefing(items: list, 출처표시: str) -> str:
+    """브리핑 이슈 리스트(JSON) → 리포트 텍스트."""
+    감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
+    lines = [f"📰 *시장 주요 이슈* ({출처표시})"]
+    n = 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip()[:20]
+        if not title:
+            continue
+        n += 1
+        sentiment = item.get("sentiment", "중립")
+        stocks    = str(item.get("stocks", "")).strip()[:40]
+        summary   = str(item.get("summary", "")).strip()[:60]
+        lines.append(f"  {n}. {감성_아이콘.get(sentiment, '⚪')} *{title}* [{sentiment}]")
+        if stocks:
+            lines.append(f"     관련: {stocks}")
+        if summary:
+            lines.append(f"     {summary}")
+        if n >= 3:
+            break
+    return "\n".join(lines) + "\n" if n else ""
+
+
 def get_market_news_briefing(market_time: str = "KST") -> str:
     """
-    현재 시장 상황과 주요 이슈 3가지를 Gemini Google Search로 실시간 검색해서
-    텔레그램 알림 최상단에 표시할 브리핑을 생성한다.
+    오늘 시장의 핵심 이슈 3가지를 리포트 최상단 브리핑으로 만든다. (v5.28 재설계)
 
-    [중학생 설명]
-    토스 주식 앱처럼 "지금 가장 중요한 시장 뉴스 3개"를 요약해서 보여준다.
-    각 이슈는 아래 형식으로 표시된다:
-      ① 이슈 제목 [호재/악재/중립]
-         → 관련 종목: 삼성전자(+3.2%), SK하이닉스(+5.1%)
-         → 한 줄 요약
-
-    Gemini Google Search Grounding으로 실시간 검색하므로
-    API 키만 있으면 별도 뉴스 구독 없이 최신 정보를 가져온다.
+    [수집 방식 — 2단계]
+      1) AI 구글 검색(Grounding): AI가 직접 검색해서 이슈를 정리
+      2) 검색이 막히면: 구글 뉴스 RSS로 '진짜 기사 제목'을 모은 뒤
+         AI에게 "이 제목들 안에서만" 이슈를 고르게 한다.
+    [기존 문제] 검색이 429로 막히면 Groq에게 그냥 "오늘 이슈 알려줘"라고 물었다.
+      Groq는 인터넷을 못 보므로 날짜에 안 맞는 가짜 이슈를 지어낼 위험이 있었다.
+      → 이제 AI는 항상 실제 검색 결과나 실제 기사 제목을 근거로만 쓴다.
 
     반환값: 브리핑 문자열 (실패 시 빈 문자열)
     """
     import datetime
-    api_key = __import__("os").getenv("GEMINI_API_KEY", "")
-    if not api_key:
-        return ""
-
-    # 현재 시각 기준 시장 구분
     from zoneinfo import ZoneInfo
-    now_h = datetime.datetime.now(ZoneInfo("Asia/Seoul")).hour  # KST 기준
+    now = datetime.datetime.now(ZoneInfo("Asia/Seoul"))
+    now_h = now.hour
     if 9 <= now_h < 16:
-        시장_컨텍스트 = "한국 주식시장(KOSPI/KOSDAQ) 장중"
+        시장_컨텍스트, 미국장 = "한국 주식시장(KOSPI/KOSDAQ) 장중", False
     elif now_h >= 22 or now_h < 6:
-        시장_컨텍스트 = "미국 주식시장(나스닥/S&P500) 장중 및 한국 시간 심야"
+        시장_컨텍스트, 미국장 = "미국 주식시장(나스닥/S&P500) 장중", True
     else:
-        시장_컨텍스트 = "글로벌 주식시장 장외"
+        시장_컨텍스트, 미국장 = "한국 장 마감 후·글로벌 시장", False
 
-    query = (
-        f"지금 {시장_컨텍스트} 기준으로 오늘 주식시장에서 "
-        f"가장 중요한 이슈 3가지를 알려줘. "
-        f"각 이슈마다: "
-        f"1) 이슈 제목(10자 이내) "
-        f"2) 호재/악재/중립 판단 "
-        f"3) 관련 종목과 등락률 "
-        f"4) 한 줄 요약(30자 이내) "
-        f"를 포함해서 아래 JSON 형식으로만 답해줘. "
-        f"다른 설명 없이 JSON만 출력해. "
-        f'[{{"title":"이슈제목","sentiment":"호재","stocks":"삼성전자+3%,SK하이닉스+5%","summary":"한줄요약"}},'
-        f'{{"title":"...","sentiment":"...","stocks":"...","summary":"..."}},'
-        f'{{"title":"...","sentiment":"...","stocks":"...","summary":"..."}}]'
+    형식 = (
+        '아래 JSON 배열로만 답해. 설명·마크다운 금지. '
+        '[{"title":"이슈제목(15자 이내)","sentiment":"호재|악재|중립",'
+        '"stocks":"관련 종목·지수와 등락(모르면 빈칸)","summary":"한 줄 요약(40자 이내)"}] '
+        '이슈는 정확히 3개.'
     )
 
+    # ── 1단계: AI 구글 검색 ───────────────────────────────
+    query = (f"{now:%Y-%m-%d} 기준 {시장_컨텍스트}에서 투자자가 알아야 할 "
+             f"가장 중요한 이슈 3가지를 실제 오늘 기사로 찾아 정리해줘. " + 형식)
+    text, _src = call_gemini_search(query, max_tokens=700)
+    items = _parse_json_any(text)
+    if any(isinstance(x, dict) and x.get("title") for x in items):
+        return _format_briefing(items, "AI 실시간 검색")
+
+    # ── 2단계: RSS 실제 헤드라인 + AI 정리 ─────────────────
     try:
-        import requests, json
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            "gemini-2.5-flash:generateContent"
-        )
-        headers = {
-            "x-goog-api-key": api_key,
-            "content-type":   "application/json",
-        }
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": query}]}],
-            "tools":    [{"google_search": {}}],   # 실시간 검색
-            "generationConfig": {"maxOutputTokens": 600},
-        }
-
-        resp = requests.post(url, headers=headers, json=payload, timeout=20)
-        if resp.status_code == 429:
-            # Gemini Google Search 429 → Groq로 뉴스 브리핑 폴백
-            groq_prompt = (
-                f"오늘 {시장_컨텍스트}에서 가장 중요한 주식시장 이슈 3가지를 알려줘. "
-                "각 이슈마다 1)이슈 제목(10자 이내) 2)호재/악재/중립 3)관련 종목 4)한 줄 요약(30자 이내)을 포함해서 "
-                '아래 JSON 형식으로만 답해줘. 다른 설명 없이 JSON만 출력해. '
-                '[{"title":"이슈제목","sentiment":"호재","stocks":"종목명","summary":"요약"},'
-                '{"title":"...","sentiment":"...","stocks":"...","summary":"..."},'
-                '{"title":"...","sentiment":"...","stocks":"...","summary":"..."}]'
-            )
-            groq_raw = _call_groq(groq_prompt, max_tokens=500)
-            if not groq_raw:
-                return ""
-            raw = groq_raw
-            raw_clean = raw.replace("```json", "").replace("```", "").strip()
-            start = raw_clean.find("[")
-            end   = raw_clean.rfind("]")
-            if start == -1 or end == -1:
-                return ""
-            try:
-                items = json.loads(raw_clean[start:end + 1])
-            except Exception:
-                return ""
-            감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
-            lines = ["📰 *시장 주요 이슈*"]
-            for i, item in enumerate(items[:3], 1):
-                title     = item.get("title",     "")[:15]
-                sentiment = item.get("sentiment", "중립")
-                stocks    = item.get("stocks",    "")[:30]
-                summary   = item.get("summary",   "")[:40]
-                아이콘    = 감성_아이콘.get(sentiment, "⚪")
-                lines.append(f"  {i}. {아이콘} *{title}* [{sentiment}]")
-                if stocks:
-                    lines.append(f"     관련: {stocks}")
-                if summary:
-                    lines.append(f"     {summary}")
-            return "\n".join(lines) + "\n"
-        if resp.status_code != 200:
-            return ""
-
-        data       = resp.json()
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return ""
-        parts = candidates[0].get("content", {}).get("parts", [])
-        raw   = " ".join(p.get("text", "") for p in parts if p.get("text")).strip()
-
-        # JSON 파싱
-        raw_clean = raw.replace("```json", "").replace("```", "").strip()
-        start = raw_clean.find("[")
-        end   = raw_clean.rfind("]")
-        if start == -1 or end == -1:
-            return ""
-        items = json.loads(raw_clean[start:end + 1])
-        if not isinstance(items, list):
-            return ""
-
-        # 브리핑 텍스트 조립
-        감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
-        lines = ["📰 *시장 주요 이슈*"]
-        for i, item in enumerate(items[:3], 1):
-            title     = item.get("title",     "")[:15]
-            sentiment = item.get("sentiment", "중립")
-            stocks    = item.get("stocks",    "")[:30]
-            summary   = item.get("summary",   "")[:40]
-            아이콘    = 감성_아이콘.get(sentiment, "⚪")
-            lines.append(
-                f"  {i}. {아이콘} *{title}* [{sentiment}]"
-            )
-            if stocks:
-                lines.append(f"     관련: {stocks}")
-            if summary:
-                lines.append(f"     {summary}")
-
-        return "\n".join(lines) + "\n"
-
-    except Exception as e:
-        print(f"⚠️ 시장 브리핑 생성 오류: {e}")
+        from data_loader import get_market_headlines
+        heads = get_market_headlines("코스피 OR 코스닥 OR 증시", "ko", 12)
+        if 미국장 or now_h >= 16:
+            heads += get_market_headlines("stock market OR Nasdaq OR S&P 500", "en", 8)
+    except Exception:
+        heads = []
+    if len(heads) < 3:
         return ""
+    목록 = "\n".join(f"{i}. {h['title']} ({h['publisher']})" for i, h in enumerate(heads, 1))
+    raw = _call_ai(
+        "너는 증권사 시황 애널리스트다. 주어진 기사 제목 목록 안의 사실만 사용한다. "
+        "목록에 없는 사건·수치·종목을 절대 지어내지 마라. 영어 제목은 한국어로 옮겨라.",
+        f"오늘({now:%Y-%m-%d}) {시장_컨텍스트} 관련 최신 기사 제목들:\n{목록}\n\n"
+        f"같은 사건은 하나로 묶고, 시장 영향이 큰 순서로 이슈 3개를 골라라. " + 형식,
+        max_tokens=600,
+    )
+    return _format_briefing(_parse_json_any(raw), "뉴스 헤드라인 기반 AI 정리")
+
 
 def get_ai_market_commentary(
     하락_레짐: bool,
@@ -633,3 +820,103 @@ def _parse_json_dict(raw: str) -> dict:
         return {}
 
     return parsed
+
+
+def _parse_json_any(raw: str) -> list:
+    """AI 응답에서 JSON 배열을 개수 상관없이 꺼낸다 (실패 시 빈 리스트)."""
+    if not raw:
+        return []
+    raw = raw.replace("```json", "").replace("```", "")
+    for s, e in (("[", "]"),):
+        i, j = raw.find(s), raw.rfind(e)
+        if i != -1 and j > i:
+            try:
+                v = json.loads(raw[i:j + 1])
+                return v if isinstance(v, list) else []
+            except Exception:
+                return []
+    return []
+
+
+# ════════════════════════════════════════════════════════════════
+# [v5.28] AI 뉴스 수집·정리 (매수 신호 종목 전용)
+# ════════════════════════════════════════════════════════════════
+
+def search_stock_news(name: str, ticker: str, 변동률: float = 0.0) -> list[str]:
+    """
+    AI 구글 검색으로 종목의 최근 핵심 뉴스를 직접 찾아온다.
+
+    [중학생 설명]
+    RSS·뉴스 API가 아무것도 못 찾았거나, 오늘 크게 움직인 종목은
+    AI에게 직접 검색을 시킨다. 무료 검색 한도가 있으므로 리포트에
+    실제로 나오는 매수 신호 종목에만, 실행당 몇 건까지만 쓴다.
+
+    반환: 한국어 뉴스 한 줄 리스트 (최대 3개, 실패 시 빈 리스트)
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    오늘 = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y-%m-%d")
+    움직임 = (f"오늘 {변동률:+.1f}% {'급등' if 변동률 > 0 else '급락'}했다. 그 이유를 우선 찾아라. "
+              if abs(변동률) >= 4.5 else "")
+    prompt = (
+        f"{오늘} 기준 최근 3일 이내 {name}({ticker}) 관련 주가에 영향을 줄 만한 실제 뉴스를 "
+        f"검색해서 최대 3건 정리해줘. {움직임}"
+        "실적·수주·공시·규제·업황 같은 사건 위주로, 기사에 없는 내용은 쓰지 마. "
+        '아래 JSON 배열로만 답해: [{"text":"한국어 한 줄 요약(60자 이내)","date":"YYYY-MM-DD"}]'
+    )
+    text, _src = call_gemini_search(prompt, max_tokens=600)
+    out = []
+    for it in _parse_json_any(text):
+        if isinstance(it, dict) and str(it.get("text", "")).strip():
+            out.append(str(it["text"]).strip()[:120])
+    return out[:3]
+
+
+def curate_stock_news_batch(items: list[dict], chunk: int = 3) -> dict:
+    """
+    종목별로 모은 뉴스 후보를 AI가 골라 정리한다.
+
+    Args:
+        items: [{"key": ticker, "name", "변동률", "headlines": [제목/요약 문자열, ...]}]
+    반환: {ticker: {"핵심": 한 줄, "뉴스": [{"text": 한국어 한 줄, "sentiment": 호재/악재/중립}]}}
+
+    [중학생 설명]
+    뉴스 수집기는 관련 없는 기사·광고·중복도 섞어서 가져온다.
+    AI가 ① 이 회사와 진짜 관련 있고 주가에 영향 줄 기사만 최대 3개 고르고
+    ② 영어면 한국어로 옮기고 ③ 호재/악재를 판단하고 ④ "왜 중요한지" 한 줄로
+    묶는다. 주어진 기사 안의 사실만 쓰게 해서 지어내기를 막는다.
+    Groq 무료 한도(분당 8천 토큰)를 넘지 않게 3종목씩 나눠 보낸다.
+    """
+    결과: dict = {}
+    items = [x for x in items if x.get("headlines")]
+    for i in range(0, len(items), chunk):
+        묶음 = items[i:i + chunk]
+        본문 = []
+        for x in 묶음:
+            heads = "\n".join(f"   - {h[:160]}" for h in x["headlines"][:8])
+            본문.append(f"[{x['key']}] {x['name']} (오늘 변동 {x.get('변동률', 0):+.1f}%)\n{heads}")
+        raw = _call_ai(
+            "너는 주식 뉴스 편집자다. 주어진 기사 목록 안의 사실만 사용하고, "
+            "없는 사실·수치를 절대 지어내지 마라.",
+            "아래 종목별 뉴스 후보를 정리해라.\n\n" + "\n\n".join(본문) + "\n\n"
+            "규칙: (1) 해당 회사와 직접 관련 있고 주가에 영향 줄 만한 기사만 최대 3개 "
+            "(2) 각 기사를 한국어 한 줄(60자 이내)로 (3) sentiment는 그 회사 주주 입장의 "
+            "호재/악재/중립 (4) 핵심은 지금 이 종목에서 가장 중요한 포인트 한 문장(50자 이내), "
+            "관련 기사가 없으면 뉴스는 빈 배열·핵심은 빈 문자열.\n"
+            'JSON 객체로만 답해: {"<종목코드>": {"핵심": "...", '
+            '"뉴스": [{"text": "...", "sentiment": "호재"}]}}',
+            max_tokens=900,
+        )
+        parsed = _parse_json_dict(raw)
+        for x in 묶음:
+            v = parsed.get(x["key"])
+            if not isinstance(v, dict):
+                continue
+            뉴스 = []
+            for n in v.get("뉴스") or []:
+                if isinstance(n, dict) and str(n.get("text", "")).strip():
+                    s = n.get("sentiment", "중립")
+                    뉴스.append({"text": str(n["text"]).strip()[:120],
+                                 "sentiment": s if s in ("호재", "악재", "중립") else "중립"})
+            결과[x["key"]] = {"핵심": str(v.get("핵심") or "").strip()[:100], "뉴스": 뉴스[:3]}
+    return 결과

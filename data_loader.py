@@ -497,92 +497,22 @@ def _get_news_alphavantage(ticker: str) -> list[dict]:
 
 def _get_news_gemini_grounding(ticker: str, name: str, 변동률: float) -> list[dict]:
     """
-    Gemini의 Google Search Grounding 기능으로 급등/급락 이유를 검색한다.
+    AI 구글 검색으로 급등/급락 이유를 찾는다. (v5.28: 하위 호환용 래퍼)
 
-    [중학생 설명]
-    변동률이 ±4.5% 이상인 날에는 Gemini에게 직접 물어본다:
-    "오늘 삼성전자가 왜 3% 올랐어?"
-    Gemini는 Google 검색을 실시간으로 해서 답변을 만들어준다.
-    이게 가장 "등락에 직접 연관된 뉴스"를 가져오는 방법이다.
-
-    변동률 ±4.5% 미만인 날은 호출하지 않는다 (API 절약).
+    예전엔 gemini-2.5-flash를 직접 하드코딩해서 호출했다(그 모델이 퇴역하면
+    조용히 실패). 이제 ai_analyst.search_stock_news(모델 자동 선택)를 쓴다.
+    기본 수집 흐름(get_news)에서는 더 이상 부르지 않고, 신호 종목 단계에서 쓴다.
     """
-    if abs(변동률) < 4.5:   # [v5.9] ±2% → ±4.5%: Gemini 호출 빈도 축소 (한도 절약)
-        return []  # 소폭 등락은 Gemini 검색 불필요
-
-    api_key = os.getenv("GEMINI_API_KEY", "")
-    if not api_key:
+    if abs(변동률) < 4.5:
         return []
-
-    방향 = "급등" if 변동률 > 0 else "급락"
-    query = (
-        f"{name}({ticker}) 오늘 주가 {방향} 이유 "
-        f"(변동률 {변동률:+.1f}%). "
-        f"오늘 발표된 뉴스, 실적, 공시, 이벤트 중심으로 짧게 요약해줘. "
-        f"한국어 2~3줄."
-    )
-
     try:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"gemini-2.5-flash:generateContent"
-        )
-        headers = {
-            "x-goog-api-key": api_key,
-            "content-type":   "application/json",
-        }
-        # grounding: Google Search 실시간 검색 활성화
-        payload = {
-            "contents": [{"role": "user", "parts": [{"text": query}]}],
-            "tools": [{"google_search": {}}],  # Gemini Grounding 핵심 설정
-            "generationConfig": {"maxOutputTokens": 300},
-        }
-        resp = requests.post(url, headers=headers, json=payload, timeout=20)
-        if resp.status_code != 200:
-            return []
-
-        data = resp.json()
-        candidates = data.get("candidates", [])
-        if not candidates:
-            return []
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = " ".join(p.get("text", "") for p in parts if p.get("text"))
-        text = text.strip()
-        if not text:
-            return []
-
-        # 검색 출처(grounding sources) 추출
-        grounding_meta = candidates[0].get("groundingMetadata", {})
-        sources = grounding_meta.get("groundingChunks", [])
-        source_titles = [
-            s.get("web", {}).get("title", "")
-            for s in sources[:2] if s.get("web")
-        ]
-        source_str = " | ".join(t for t in source_titles if t)
-
-        결과_텍스트 = f"[{방향} 원인] {text}"
-        if source_str:
-            결과_텍스트 += f" (출처: {source_str})"
-
-        # 감성은 변동률 방향으로 자동 결정
-        sentiment = "호재" if 변동률 > 0 else "악재"
-
-        return [{
-            "title":     결과_텍스트[:250],
-            "summary":   "",
-            "sentiment": sentiment,
-            "source":    "gemini_grounding",
-        }]
-
-    except Exception as e:
-        print(f"⚠️ Gemini Grounding 뉴스 오류 ({ticker}): {e}")
+        from ai_analyst import search_stock_news
+        lines = search_stock_news(name, ticker, 변동률)
+    except Exception:
         return []
-
-
-# ─────────────────────────────────────────
-# 뉴스 통합 수집 (3중 소스 폴백)
-# ─────────────────────────────────────────
-
+    감성 = "호재" if 변동률 > 0 else "악재"
+    return [{"title": t, "summary": "", "source": "gemini_grounding",
+             "sentiment": 감성} for t in lines]
 
 
 def get_today_open(ticker: str) -> float | None:
@@ -870,6 +800,58 @@ _RSS_NOISE_PATTERNS = [
 ]
 
 
+def get_market_headlines(query: str, lang: str = "ko", max_items: int = 15,
+                         max_age_days: int = 2) -> list[dict]:
+    """
+    시장 전체 헤드라인을 구글 뉴스 RSS로 가져온다. (v5.28 — AI 브리핑 재료)
+
+    [중학생 설명]
+    AI에게 "오늘 시장 이슈 알려줘"라고만 하면, 인터넷을 못 보는 AI는
+    그럴듯한 가짜 뉴스를 지어낼 수 있다. 그래서 진짜 기사 제목을 먼저
+    모아서 AI에게 주고, "이 안에서만 골라 요약해"라고 시킨다.
+
+    반환: [{"title", "publisher", "summary"}] 최신순
+    """
+    import urllib.parse
+    import xml.etree.ElementTree as _ET
+    hl, gl, ceid = ("ko", "KR", "KR:ko") if lang == "ko" else ("en-US", "US", "US:en")
+    url = (f"https://news.google.com/rss/search?q={urllib.parse.quote(query)}"
+           f"&hl={hl}&gl={gl}&ceid={urllib.parse.quote(ceid)}")
+    try:
+        resp = requests.get(url, headers=_GOOGLE_RSS_HEADERS, timeout=15)
+        if resp.status_code != 200:
+            return []
+        root = _ET.fromstring(resp.content)
+    except Exception:
+        return []
+    cutoff = datetime.now(timezone.utc) - timedelta(days=max_age_days)
+    out = []
+    for item in root.findall(".//item"):
+        title = _clean_rss_title(item.findtext("title"))
+        if not title or len(title) < 10 or any(p in title for p in _RSS_NOISE_PATTERNS):
+            continue
+        pub = _parse_rss_date(item.findtext("pubDate"))
+        if pub is not None and pub < cutoff:
+            continue
+        src = item.find("source")
+        out.append({"title": title,
+                    "publisher": (src.text or "").strip() if src is not None else "",
+                    "summary": _strip_html(item.findtext("description"))[:120],
+                    "_pub": pub or datetime.now(timezone.utc)})
+    out.sort(key=lambda x: x["_pub"], reverse=True)
+    seen, result = set(), []
+    for it in out:
+        k = "".join(c for c in it["title"].lower() if c.isalnum())[:30]
+        if k in seen:
+            continue
+        seen.add(k)
+        it.pop("_pub", None)
+        result.append(it)
+        if len(result) >= max_items:
+            break
+    return result
+
+
 def _get_news_google_rss(ticker: str, name: str = "", 변동률: float = 0.0) -> list[dict]:
     """
     구글 뉴스 RSS로 뉴스를 수집한다. (한국주식 보강용 — v5.16 품질 개선)
@@ -998,8 +980,8 @@ def get_news(ticker: str, name: str = "", 변동률: float = 0.0) -> list[dict]:
     """
     3중 소스 폴백으로 뉴스를 수집한다.
 
-    [수집 우선순위 — 6중 폴백]
-    1) Gemini Grounding → 변동률 ±4.5% 이상인 날, 급등/급락 이유 실시간 검색
+    [수집 우선순위 — 5중 폴백] (v5.28: AI 검색은 신호 종목 단계로 이동)
+    1) (없음) AI 검색 → scheduler_job 'AI 뉴스 정리'에서 매수 신호 종목만
     2) Alpha Vantage   → 미국주식 전용, 감성 점수 포함 (25회/일)
     3) 구글 뉴스 RSS    → 한국주식 1순위, 키·한도 없음 (v5.16 품질개선: 검색어 정교화·요약·최신성·품질필터)
     4) GNews           → RSS 미충족 종목 + 보강, Google News 기반 (100회/일)
@@ -1013,12 +995,11 @@ def get_news(ticker: str, name: str = "", 변동률: float = 0.0) -> list[dict]:
 
     raw_items: list[dict] = []
 
-    # ── 소스 1: Gemini Grounding (급등/급락 원인 직접 검색) ──
-    # 변동률 ±4.5% 이상인 날만 Gemini Grounding 시도
-    # ±1%는 일상적 노이즈 수준 — Gemini 호출 낭비 + 429 위험 증가
-    if abs(변동률) >= 4.5:   # [v5.9] ±2% → ±4.5% (위 _get_news_gemini_grounding과 동일 기준 유지)
-        gemini_news = _get_news_gemini_grounding(ticker, name, 변동률)
-        raw_items.extend(gemini_news)
+    # ── [v5.28] AI 검색(Gemini Grounding)은 여기서 하지 않는다 ──
+    # 예전엔 분석하는 100여 종목 전부 중 ±4.5% 종목마다 AI 검색을 해서
+    # 무료 검색 한도를 엉뚱한 종목(리포트에 안 나오는)에 썼다.
+    # 이제 AI 검색은 리포트에 실제로 나오는 매수 신호 종목에만
+    # scheduler_job의 'AI 뉴스 정리' 단계에서 한다 (ai_analyst.search_stock_news).
 
     # ── 소스 2: Alpha Vantage (감성 점수 포함) ──────────────
     # 미국 주식·크립토만 지원 (한국 주식은 yfinance 폴백)
@@ -1107,7 +1088,7 @@ def get_news(ticker: str, name: str = "", 변동률: float = 0.0) -> list[dict]:
         return pos + neg + source_bonus
 
     raw_items.sort(key=_event_score, reverse=True)
-    return raw_items[:5]  # 최대 5개
+    return raw_items[:8]  # 최대 8개 (v5.28: AI가 고를 후보를 넉넉히)
 
 
 # ─────────────────────────────────────────
@@ -1162,7 +1143,8 @@ def _classify_sentiment(item: dict, text: str) -> str:
 # 뉴스 요약 최종 반환 (외부 인터페이스)
 # ─────────────────────────────────────────
 
-def get_news_summary(ticker: str, 현재가: float, 전일_종가: float, name: str = ""):
+def get_news_summary(ticker: str, 현재가: float, 전일_종가: float, name: str = "",
+                     max_items: int = 3):
     """
     뉴스 요약(한 줄) 최대 3개와 당일 변동률을 반환한다.
 
@@ -1218,7 +1200,7 @@ def get_news_summary(ticker: str, 현재가: float, 전일_종가: float, name: 
                 "source":    source,
             })
 
-            if len(뉴스_목록) >= 3:
+            if len(뉴스_목록) >= max_items:
                 break
 
         return (뉴스_목록 if 뉴스_목록 else None), 변동률

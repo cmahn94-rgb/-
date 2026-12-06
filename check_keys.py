@@ -37,48 +37,44 @@ def check(name: str) -> str:
 
 
 def test_groq() -> str:
+    """
+    [v5.28] 봇과 똑같은 '모델 자동 선택'으로 Groq를 점검한다.
+    예전엔 종료된 llama-3.3-70b를 하드코딩해서, 키가 멀쩡해도 실패로 나왔다.
+    """
     key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         return "  GROQ      ❌ 키 없음"
     try:
-        r = requests.post(
-            "https://api.groq.com/openai/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}"},
-            json={"model": "llama-3.3-70b-versatile",
-                  "messages": [{"role": "user", "content": "hi"}],
-                  "max_tokens": 5},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            return "  GROQ      ✅ 작동 (200 OK)"
-        if r.status_code == 401:
-            return "  GROQ      ❌ 인증 실패 (401) — 키가 틀림"
-        if r.status_code == 429:
-            return "  GROQ      ⚠️ 한도 초과 (429) — 키는 유효, 잠시 후 재시도"
-        return f"  GROQ      ⚠️ HTTP {r.status_code}"
+        import ai_analyst as ai
+        avail = ai._list_available("groq")
+        cands = ai._candidates("groq", ai._prefs("AI_GROQ_MODELS", ai._GROQ_PREFS_DEFAULT))
+        text = ai._call_groq("한 단어로만 답해: 안녕", max_tokens=20)
+        s = ai.AI_STATUS["groq"]
+        목록 = f"사용 가능 모델 {len(avail)}개" if avail else "모델 목록 조회 실패"
+        if text:
+            return f"  GROQ      ✅ 작동 — 선택 모델 {s['model']} ({목록})"
+        return (f"  GROQ      ❌ 실패 — 후보 {cands[:3]} / 마지막 오류: {s['last_err'] or '없음'} "
+                f"({목록})")
     except Exception as e:
         return f"  GROQ      ⚠️ 호출 오류: {e}"
 
 
 def test_gemini() -> str:
+    """[v5.28] Gemini 문장 생성 + 구글 검색 연동을 봇과 같은 방식으로 점검."""
     key = os.getenv("GEMINI_API_KEY", "").strip()
     if not key:
         return "  GEMINI    ❌ 키 없음"
     try:
-        r = requests.post(
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-            headers={"x-goog-api-key": key, "content-type": "application/json"},
-            json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-                  "generationConfig": {"maxOutputTokens": 5}},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            return "  GEMINI    ✅ 작동 (200 OK)"
-        if r.status_code in (400, 403):
-            return f"  GEMINI    ❌ 인증/권한 실패 ({r.status_code}) — 키 확인 필요"
-        if r.status_code == 429:
-            return "  GEMINI    ⚠️ 한도 초과 (429) — 키는 유효"
-        return f"  GEMINI    ⚠️ HTTP {r.status_code}"
+        import ai_analyst as ai
+        avail = ai._list_available("gemini")
+        목록 = f"사용 가능 모델 {len(avail)}개" if avail else "모델 목록 조회 실패"
+        text = ai._call_gemini_direct("짧게 답해.", "한 단어로만 답해: 안녕", 20)
+        g = ai.AI_STATUS["gemini"]
+        줄 = [f"  GEMINI    {'✅ 작동 — 선택 모델 ' + str(g['model']) if text else '❌ 실패 — ' + (g['last_err'] or '원인 미상')} ({목록})"]
+        found, src = ai.call_gemini_search("오늘 코스피 지수 마감 상황을 한 문장으로 알려줘.", 200)
+        sr = ai.AI_STATUS["search"]
+        줄.append(f"  AI검색    {'✅ 작동 — 선택 모델 ' + str(sr['model']) + f' (출처 {len(src)}개)' if found else '❌ 실패 — ' + (sr['last_err'] or '원인 미상') + ' (무료 키는 2.5 계열만 검색 가능)'}")
+        return "\n".join(줄)
     except Exception as e:
         return f"  GEMINI    ⚠️ 호출 오류: {e}"
 

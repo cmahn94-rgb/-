@@ -55,6 +55,10 @@ from ai_analyst    import (
     get_market_news_briefing,
     get_ai_signal_reasons_batch,
     translate_to_korean_one_line_batch,
+    curate_stock_news_batch,     # v5.28: AI 뉴스 정리
+    search_stock_news,           # v5.28: AI 검색 뉴스 수집
+    get_ai_status_line,          # v5.28: AI 전부 실패 시 안내
+    AI_STATUS,
 )
 
 MAX_WORKERS = 20       # 동시에 분석할 종목 수 (너무 많으면 API 제한에 걸림)
@@ -204,7 +208,7 @@ def analyze_one(종목, settings):
     갭_비율 = 0.0
     if df_5d is not None and len(df_5d) >= 2:
         전일_종가 = df_5d["Close"].squeeze().iloc[-2]
-        뉴스_목록, 변동률 = get_news_summary(ticker, 현재가, 전일_종가, name=name)
+        뉴스_목록, 변동률 = get_news_summary(ticker, 현재가, 전일_종가, name=name, max_items=8)
         # 당일 시가 갭 확인 (장 시작 직후 알림에만 유효)
         당일_시가 = get_today_open(ticker)
         if 당일_시가 and 전일_종가:
@@ -620,6 +624,38 @@ def build_report_sections(종목목록, settings, 크립토_하락_레짐, 포�
         time.sleep(10)
     ai_reason_map = get_ai_signal_reasons_batch(reason_inputs)
 
+    # ── [v5.28] AI 뉴스 수집·정리 (리포트에 나오는 매수 신호 종목만) ──
+    # ① 뉴스 후보가 부족하거나 오늘 ±4.5% 이상 움직인 종목은 AI가 구글 검색으로 직접 수집
+    # ② 후보 기사들을 AI가 골라 한국어 한 줄·호재/악재·핵심 포인트로 정리
+    # 무료 한도 보호: AI 검색은 실행당 AI_NEWS_SEARCH_MAX건(기본 4), 정리는 3종목씩 묶음
+    ai_news_map = {}
+    try:
+        _검색_남은 = int(settings.get("AI_NEWS_SEARCH_MAX", 4))
+        _news_inputs, _표시수 = [], 0
+        for ticker, _, _ in 신호_종목_순서:
+            d = 결과_맵.get(ticker)
+            if d is None or d["market"] in ("CRYPTO", "CRYPTO_KRW"):
+                continue
+            _표시수 += 1
+            if _표시수 > max_display:
+                break
+            _heads = [n.get("text", "") for n in (d.get("뉴스_목록") or []) if isinstance(n, dict)]
+            _변동 = float(d.get("변동률") or 0.0)
+            if (len(_heads) < 2 or abs(_변동) >= 4.5) and _검색_남은 > 0:
+                _검색_남은 -= 1
+                _found = search_stock_news(d["name"], ticker, _변동)
+                if _found:
+                    print(f"  🔎 AI 검색 뉴스: {d['name']} {len(_found)}건")
+                _heads = _found + _heads
+            if _heads:
+                _news_inputs.append({"key": ticker, "name": d["name"],
+                                     "변동률": _변동, "headlines": _heads})
+        if _news_inputs:
+            ai_news_map = curate_stock_news_batch(_news_inputs)
+            print(f"  🗞️ AI 뉴스 정리: {len(ai_news_map)}/{len(_news_inputs)}종목")
+    except Exception as _e:
+        print(f"  ⚠️ AI 뉴스 정리 오류: {_e}")
+
     # ── 매수 신호 섹션 조립 (우선순위 정렬 순서로) ──────────
     표시된_주식_수 = 0
     크립토_rank   = 0   # 크립토 섹션 독립 번호 카운터
@@ -893,7 +929,17 @@ def build_report_sections(종목목록, settings, 크립토_하락_레짐, 포�
         신호_블록 += bt_문구
 
         # 뉴스 블록 (매수 신호 종목만)
+        # [v5.28] AI가 정리한 뉴스가 있으면 그것을 쓰고, 없으면 기존 방식(최대 3개)
+        _ai_news = ai_news_map.get(ticker) or {}
+        if _ai_news.get("뉴스"):
+            신호_블록 += f"  • 📰 뉴스 (변동 {변동률:+.1f}%) · AI 정리:\n"
+            if _ai_news.get("핵심"):
+                신호_블록 += f"    💡 {_ai_news['핵심']}\n"
+            for _n in _ai_news["뉴스"]:
+                신호_블록 += f"    - [{_n['sentiment']}] {_n['text']}\n"
+            뉴스_목록 = None   # 아래 기존 블록 건너뜀
         if 뉴스_목록:
+            뉴스_목록 = 뉴스_목록[:3]
             신호_블록 += f"  • 📰 뉴스 (변동 {변동률:+.1f}%):\n"
 
             # source 필드 기반 번역 대상 분류
@@ -976,7 +1022,7 @@ def build_report_sections(종목목록, settings, 크립토_하락_레짐, 포�
             매도_블록 += f"  • 📰 뉴스 (변동 {매도_변동률:+.1f}%):\n"
 
             sell_texts, sell_sentiments, sell_번역필요 = [], [], []
-            for item in 매도_뉴스["뉴스_목록"]:
+            for item in 매도_뉴스["뉴스_목록"][:3]:   # v5.28: 후보가 8개로 늘어 표시는 3개로 제한
                 text      = item.get("text", "")      if isinstance(item, dict) else str(item)
                 sentiment = item.get("sentiment", "중립") if isinstance(item, dict) else "중립"
                 source    = item.get("source", "yfinance") if isinstance(item, dict) else "yfinance"
@@ -1351,6 +1397,10 @@ def run_analysis(include_crypto=True, include_markets=None):
     if ai_코멘트:
         리포트 += ai_코멘트
         리포트 += "─────────────────────────\n"
+    # [v5.28] AI가 전부 실패했으면 '조용히 사라지지' 않고 이유를 알린다
+    _ai_안내 = get_ai_status_line()
+    if _ai_안내:
+        리포트 += _ai_안내 + "─────────────────────────\n"
 
     # 🛡️ 안정 전략 섹션 (헤더를 항상 표시 → 모멘텀 ⚡ 섹션과 대칭)
     # 신호가 없을 때도 "오류가 아니라 정상적으로 없음"임을 명확히 알린다.
@@ -1494,6 +1544,12 @@ def run_analysis(include_crypto=True, include_markets=None):
         from fundamental import _supply_demand_source_count as _sdc
         # 수급·VIX 헬스 반영 (observability.record_data_source_health로 추출)
         _obs.record_data_source_health(_sdc, settings.get("CURRENT_VIX", 15.0))
+        # [v5.28] AI 전체: 이번 실행에 AI를 불렀는데 한 번도 성공 못 했으면 실패
+        _ai_ok = sum(AI_STATUS[p]["ok"] for p in AI_STATUS)
+        _ai_try = _ai_ok + sum(AI_STATUS[p]["fail"] for p in AI_STATUS)
+        if _ai_try:
+            _obs.health.record("AI 전체", ok=_ai_ok > 0,
+                               detail="" if _ai_ok else "모든 AI 호출 실패")
         print(_obs.health.summary())
         헬스_경고 = _obs.health.persist_and_check_streaks(streak_threshold=3)
         for _w in 헬스_경고:
