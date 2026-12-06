@@ -724,3 +724,198 @@ class TestRegradeOldVersion:
         finally:
             if os.path.exists(pt._log_path()):
                 os.remove(pt._log_path())
+
+
+# ═══════════════════════════════════════════════════════════
+# 13. v5.28 AI 계층 — 모델 자동 선택·생각량 제어·실패 가시화·AI 뉴스
+# ═══════════════════════════════════════════════════════════
+class _Resp:
+    def __init__(self, status=200, js=None, text=""):
+        self.status_code, self._js = status, js
+        self.text = text or (json.dumps(js) if js is not None else "")
+    def json(self):
+        return self._js
+
+import json  # noqa: E402  (_Resp에서 사용)
+
+
+def _reset_ai(monkeypatch, groq=True, gemini=True):
+    import ai_analyst as ai
+    for p in ai.AI_STATUS:
+        ai.AI_STATUS[p] = {"ok": 0, "fail": 0, "last_err": "", "model": None}
+    ai._DEAD_MODELS.clear(); ai._AVAILABLE.clear(); ai._ANNOUNCED = True
+    for k in ("AI_GROQ_MODELS", "AI_GEMINI_MODELS", "AI_SEARCH_MODELS"):
+        monkeypatch.delenv(k, raising=False)
+    if groq: monkeypatch.setenv("GROQ_API_KEY", "g")
+    else: monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    if gemini: monkeypatch.setenv("GEMINI_API_KEY", "m")
+    else: monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setattr(ai, "load_dotenv", lambda *a, **k: None)
+    return ai
+
+
+class TestAIModelSelection:
+    def test_picks_first_available_and_skips_retired(self, monkeypatch):
+        """종료된 llama는 목록에 없으므로 건너뛰고 gpt-oss-120b를 고른다."""
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(
+            200, {"data": [{"id": "openai/gpt-oss-120b"}, {"id": "openai/gpt-oss-20b"}]}))
+        sent = {}
+        def post(url, json=None, **k):
+            sent.update(json); return _Resp(200, {"choices": [{"message": {"content": "좋음"}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        assert ai._call_groq("hi", 300) == "좋음"
+        assert sent["model"] == "openai/gpt-oss-120b"
+        assert sent["reasoning_effort"] == "low"             # 생각량 제어
+        assert sent["max_completion_tokens"] >= 1024          # 생각 토큰 여유 (Groq TPM 고려)
+
+    def test_model_gone_falls_to_next(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))   # 목록 조회 실패
+        calls = []
+        def post(url, json=None, **k):
+            calls.append(json["model"])
+            if json["model"] == "openai/gpt-oss-120b":
+                return _Resp(404, text='{"error":{"code":"model_not_found"}}')
+            return _Resp(200, {"choices": [{"message": {"content": "ok"}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        assert ai._call_groq("hi") == "ok"
+        assert calls[0] == "openai/gpt-oss-120b" and len(calls) == 2
+        assert "openai/gpt-oss-120b" in ai._DEAD_MODELS
+
+    def test_env_override(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setenv("AI_GROQ_MODELS", "my/model-a, my/model-b")
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        assert ai._candidates("groq", ai._prefs("AI_GROQ_MODELS", ai._GROQ_PREFS_DEFAULT)) \
+            == ["my/model-a", "my/model-b"]
+
+
+class TestGeminiThinking:
+    def test_thinking_config_and_thought_parts_dropped(self, monkeypatch):
+        ai = _reset_ai(monkeypatch, groq=False)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(
+            200, {"models": [{"name": "models/gemini-3.8-flash",
+                              "supportedGenerationMethods": ["generateContent"]}]}))
+        sent = {}
+        def post(url, json=None, **k):
+            sent.update(json)
+            return _Resp(200, {"candidates": [{"content": {"parts": [
+                {"text": "생각중...", "thought": True}, {"text": "최종 답"}]}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        assert ai._call_ai("sys", "user") == "최종 답"
+        assert sent["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "low"}
+        assert sent["generationConfig"]["maxOutputTokens"] >= 2048
+
+    def test_empty_max_tokens_tries_next_model(self, monkeypatch):
+        ai = _reset_ai(monkeypatch, groq=False)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        def post(url, json=None, **k):
+            if "gemini-3.8-flash" in url:
+                return _Resp(200, {"candidates": [{"finishReason": "MAX_TOKENS",
+                                                   "content": {"parts": []}}]})
+            return _Resp(200, {"candidates": [{"content": {"parts": [{"text": "답"}]}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        assert ai._call_gemini_direct("s", "u") == "답"
+
+    def test_search_returns_sources_and_uses_25_first(self, monkeypatch):
+        ai = _reset_ai(monkeypatch, groq=False)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        urls = []
+        def post(url, json=None, **k):
+            urls.append(url)
+            assert json["tools"] == [{"google_search": {}}]
+            assert json["generationConfig"]["thinkingConfig"] == {"thinkingBudget": 0}
+            return _Resp(200, {"candidates": [{"content": {"parts": [{"text": "검색답"}]},
+                "groundingMetadata": {"groundingChunks": [{"web": {"title": "T", "uri": "U"}}]}}]})
+        monkeypatch.setattr(ai.requests, "post", post)
+        text, src = ai.call_gemini_search("q")
+        assert text == "검색답" and src == [("T", "U")]
+        assert "gemini-2.5-flash-lite" in urls[0]
+
+
+class TestAIFailureVisibility:
+    def test_status_line_when_all_fail(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        monkeypatch.setattr(ai.requests, "post", lambda *a, **k: _Resp(404, text="model_not_found"))
+        assert ai._call_ai("s", "u") == ""
+        line = ai.get_ai_status_line()
+        assert "AI 해설 생략" in line and "모델 종료" in line
+
+    def test_no_status_line_when_ok(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        monkeypatch.setattr(ai.requests, "post", lambda *a, **k: _Resp(
+            200, {"choices": [{"message": {"content": "ok"}}]}))
+        ai._call_ai("s", "u")
+        assert ai.get_ai_status_line() == ""
+
+    def test_health_recorded(self, monkeypatch):
+        import observability as obs
+        ai = _reset_ai(monkeypatch)
+        obs.health._counts.clear()
+        monkeypatch.setattr(ai.requests, "get", lambda *a, **k: _Resp(500))
+        monkeypatch.setattr(ai.requests, "post", lambda *a, **k: _Resp(
+            200, {"choices": [{"message": {"content": "ok"}}]}))
+        ai._call_ai("s", "u")
+        assert obs.health.get_source_health()["AI-Groq"]["성공"] == 1
+
+
+class TestAINews:
+    def test_briefing_falls_back_to_rss_headlines(self, monkeypatch):
+        """검색이 막히면 '실제 기사 제목'을 근거로 AI가 정리 (지어내기 방지)."""
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: ("", []))
+        import data_loader
+        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: [
+            {"title": f"코스피 기사 제목 {i}번 반도체 강세", "publisher": "연합"} for i in range(5)])
+        seen = {}
+        def fake_ai(sys_p, user, max_tokens=300):
+            seen["user"] = user
+            return '[{"title":"반도체 강세","sentiment":"호재","stocks":"","summary":"요약"}]'
+        monkeypatch.setattr(ai, "_call_ai", fake_ai)
+        out = ai.get_market_news_briefing()
+        assert "반도체 강세" in out and "헤드라인 기반" in out
+        assert "코스피 기사 제목 0번" in seen["user"]       # 실제 제목이 근거로 전달됨
+
+    def test_briefing_no_headlines_no_fabrication(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: ("", []))
+        import data_loader
+        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: [])
+        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("근거 없이 AI를 부르면 안 됨")))
+        assert ai.get_market_news_briefing() == ""
+
+    def test_curate_batch_chunks_and_parses(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        calls = []
+        def fake_ai(sys_p, user, max_tokens=300):
+            calls.append(user)
+            keys = [k for k in ("A", "B", "C", "D") if f"[{k}]" in user]
+            return json.dumps({k: {"핵심": f"{k} 핵심", "뉴스": [
+                {"text": f"{k} 뉴스", "sentiment": "호재"}, {"text": "x", "sentiment": "이상값"}]}
+                for k in keys}, ensure_ascii=False)
+        monkeypatch.setattr(ai, "_call_ai", fake_ai)
+        items = [{"key": k, "name": k, "변동률": 1.0, "headlines": ["h1", "h2"]} for k in "ABCD"]
+        out = ai.curate_stock_news_batch(items)
+        assert len(calls) == 2                          # 3종목씩 묶음
+        assert out["D"]["핵심"] == "D 핵심"
+        assert out["A"]["뉴스"][1]["sentiment"] == "중립"  # 이상값은 중립으로
+
+    def test_search_stock_news_parses(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: (
+            '```json\n[{"text":"수주 공시","date":"2026-12-05"},{"text":"실적 발표"}]\n```', []))
+        assert ai.search_stock_news("삼성", "005930.KS", 6.0) == ["수주 공시", "실적 발표"]
+
+    def test_bulk_news_no_longer_calls_ai_search(self, monkeypatch):
+        """100여 종목 일괄 수집에서는 AI 검색을 쓰지 않는다 (무료 한도 보호)."""
+        import data_loader
+        monkeypatch.setattr(data_loader, "_get_news_gemini_grounding",
+                            lambda *a, **k: (_ for _ in ()).throw(AssertionError("호출 금지")))
+        for f in ("_get_news_alphavantage", "_get_news_google_rss", "_get_news_gnews",
+                  "_get_news_newsapi", "_get_news_yfinance"):
+            monkeypatch.setattr(data_loader, f, lambda *a, **k: [])
+        assert data_loader.get_news("005930.KS", "삼성전자", 9.0) == []
