@@ -71,9 +71,19 @@ def test_gemini() -> str:
         text = ai._call_gemini_direct("짧게 답해.", "한 단어로만 답해: 안녕", 20)
         g = ai.AI_STATUS["gemini"]
         줄 = [f"  GEMINI    {'✅ 작동 — 선택 모델 ' + str(g['model']) if text else '❌ 실패 — ' + (g['last_err'] or '원인 미상')} ({목록})"]
+        # [v5.29] 검색: Gemini 구글 검색 → Groq 브라우저 검색 순서로 시도.
+        # '무료 키라 안 되는 것'은 고장이 아니므로 ⚠️로, 진짜 오류만 ❌로 표시한다.
         found, src = ai.call_gemini_search("오늘 코스피 지수 마감 상황을 한 문장으로 알려줘.", 200)
         sr = ai.AI_STATUS["search"]
-        줄.append(f"  AI검색    {'✅ 작동 — 선택 모델 ' + str(sr['model']) + f' (출처 {len(src)}개)' if found else '❌ 실패 — ' + (sr['last_err'] or '원인 미상') + ' (무료 키는 2.5 계열만 검색 가능)'}")
+        if found:
+            줄.append(f"  AI검색    ✅ 작동 — {sr['model']} (출처 {len(src)}개)")
+        elif ai._SEARCH_UNSUPPORTED and not sr["fail"]:
+            줄.append("  AI검색    ⚠️ 무료 키로는 미지원 — 시장 브리핑·종목 뉴스는 "
+                      "RSS 실제 헤드라인 + AI 정리로 대체 (정상 동작)")
+        else:
+            줄.append(f"  AI검색    ❌ 실패 — {sr['last_err'] or '원인 미상'}")
+        for n in sr.get("미지원", [])[:6]:
+            줄.append(f"            · 시도: {n}")
         return "\n".join(줄)
     except Exception as e:
         return f"  GEMINI    ⚠️ 호출 오류: {e}"

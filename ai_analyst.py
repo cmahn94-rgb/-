@@ -189,7 +189,8 @@ def announce_models():
     t = _candidates("gemini", _prefs("AI_GEMINI_MODELS", _GEMINI_TEXT_PREFS_DEFAULT)) if os.getenv("GEMINI_API_KEY") else []
     s = _candidates("search", _prefs("AI_SEARCH_MODELS", _GEMINI_SEARCH_PREFS_DEFAULT)) if os.getenv("GEMINI_API_KEY") else []
     print(f"  🤖 AI 모델 선택: Groq={g[0] if g else '없음'} | "
-          f"Gemini={t[0] if t else '없음'} | 검색={s[0] if s else '없음'}")
+          f"Gemini={t[0] if t else '없음'} | "
+          f"검색=Gemini({', '.join(s[:2]) if s else '없음'}) → Groq 브라우저 검색 → RSS 대체")
 
 
 def _is_model_gone(status: int, body: str) -> bool:
@@ -304,7 +305,9 @@ def _gemini_generate(model: str, user_content: str, system_prompt: str = "",
         if resp.status_code == 400 and "thinking" in resp.text.lower() and "thinkingConfig" in gen:
             gen.pop("thinkingConfig", None)       # 생각 설정 미지원 모델 → 빼고 재시도
             continue
-        if resp.status_code in (429, 503) and attempt < MAX_RETRIES:
+        if resp.status_code in (429, 503) and attempt < MAX_RETRIES \
+                and not _is_free_tier_block(resp.status_code, resp.text):
+            # 일시적 한도·과부하만 잠깐 기다렸다 재시도 ('무료 키 미지원'은 기다려도 소용없음)
             time.sleep(BASE_DELAY * (2 ** attempt))
             continue
         if resp.status_code != 200:
@@ -346,36 +349,150 @@ def _call_gemini_direct(system_prompt: str, user_content: str, max_output_tokens
     return ""
 
 
-def call_gemini_search(prompt: str, max_tokens: int = 600) -> tuple[str, list]:
-    """
-    구글 검색 연동(Grounding)으로 '실시간 웹 검색 + 요약'을 한다. (v5.28 공용)
+# 이번 실행에서 '무료 키로는 검색 미지원'으로 판정된 경로 → 다시 시도하지 않음
+_SEARCH_UNSUPPORTED: dict = {}     # {"gemini": 이유, "groq": 이유}
 
-    반환: (답변 텍스트, [(출처 제목, URL), ...])  실패 시 ("", [])
+
+def _is_free_tier_block(status: int, body: str) -> bool:
+    """
+    '한도를 다 썼다'가 아니라 '무료 키에는 이 기능이 아예 없다'는 거절인지.
 
     [중학생 설명]
-    일반 AI는 학습 이후 소식을 모른다. 검색 연동을 켜면 AI가 구글 검색을
-    직접 해보고 답한다. 무료 티어에선 2.5 계열 모델만 검색이 되므로
-    선호 목록 맨 앞에 둔다. 검색이 안 되면 빈 값 → 호출한 쪽이 RSS로 대신한다.
+    Gemini 3.x의 구글 검색은 무료 키에서 한도가 0으로 잡혀 있어서 429가 온다.
+    이건 고장이 아니라 '요금제상 안 되는 기능'이다. 이런 걸 실패로 세면
+    매일 '3일 연속 실패' 경고가 울리므로 따로 '미지원'으로 분류한다.
     """
-    load_dotenv()
-    if not os.getenv("GEMINI_API_KEY"):
+    b = (body or "").lower()
+    if status == 429 and ("limit: 0" in b or "limit:0" in b or "free_tier" in b
+                          or "free tier" in b):
+        return True
+    return status in (400, 403) and any(k in b for k in (
+        "billing", "not available", "not supported for", "paid", "plan does not",
+        "upgrade", "tool", "browser_search"))
+
+
+def _note_unsupported(provider: str, model: str, status: int):
+    AI_STATUS["search"].setdefault("미지원", [])
+    AI_STATUS["search"]["미지원"].append(f"{provider}:{model} HTTP {status}")
+
+
+def _gemini_search(prompt: str, max_tokens: int):
+    """Gemini 구글 검색 연동. 반환 (텍스트, 출처) 또는 ("", [])."""
+    if not os.getenv("GEMINI_API_KEY") or "gemini" in _SEARCH_UNSUPPORTED:
         return "", []
-    announce_models()
+    미지원만 = True
     for model in _candidates("search", _prefs("AI_SEARCH_MODELS", _GEMINI_SEARCH_PREFS_DEFAULT)):
         status, text, cand, err = _gemini_generate(model, prompt, "", max_tokens, search=True)
         if text:
             chunks = (cand.get("groundingMetadata") or {}).get("groundingChunks") or []
             src = [(c["web"].get("title", ""), c["web"].get("uri", ""))
                    for c in chunks if c.get("web")]
-            _record("search", True, model)
+            _record("search", True, f"gemini:{model}")
             return text, src
         if _is_model_gone(status, err):
             _DEAD_MODELS.add(model)
-            _record("search", False, model, f"HTTP {status} 모델 종료/없음")
+            _note_unsupported("gemini", model, status)
             continue
-        _record("search", False, model, f"HTTP {status} {err[:60]}")
-        # 429(검색 한도)는 다음 모델의 별도 한도로 넘어가 본다
+        if _is_free_tier_block(status, err):
+            _note_unsupported("gemini", model, status)       # 고장 아님 → 실패로 안 셈
+            continue
+        미지원만 = False
+        _record("search", False, f"gemini:{model}", f"HTTP {status} {err[:60]}")
+    if 미지원만:
+        _SEARCH_UNSUPPORTED["gemini"] = "무료 키 검색 미지원(또는 모델 종료)"
+        print("  ℹ️ Gemini 구글 검색: 무료 키로는 미지원 → Groq 브라우저 검색 시도")
     return "", []
+
+
+def _groq_browser_search(prompt: str, max_tokens: int):
+    """
+    Groq gpt-oss 내장 '브라우저 검색'. 반환 (텍스트, 출처) 또는 ("", []).
+    (무료 키에서 되는지는 요금제에 따라 다름 → 거절되면 미지원으로 분류)
+    """
+    key = os.getenv("GROQ_API_KEY", "")
+    if not key or "groq" in _SEARCH_UNSUPPORTED:
+        return "", []
+    avail = _list_available("groq")
+    models = [m for m in ("openai/gpt-oss-120b", "openai/gpt-oss-20b")
+              if m not in _DEAD_MODELS and (avail is None or m in avail)]
+    미지원만 = True
+    for model in models:
+        body = {"model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "tools": [{"type": "browser_search"}], "tool_choice": "required",
+                "reasoning_effort": "low",
+                "max_completion_tokens": max(2048, max_tokens * 3),
+                "temperature": 0.3}
+        try:
+            r = requests.post(_GROQ_API_URL, json=body, timeout=60,
+                              headers={"Authorization": f"Bearer {key}",
+                                       "Content-Type": "application/json"})
+        except Exception as e:
+            미지원만 = False
+            _record("search", False, f"groq:{model}", type(e).__name__)
+            continue
+        if r.status_code == 200:
+            try:
+                msg = r.json()["choices"][0]["message"]
+            except Exception:
+                msg = {}
+            text = re.sub(r"<think>.*?</think>", "", msg.get("content") or "", flags=re.S).strip()
+            src = []
+            for t in msg.get("executed_tools") or []:
+                for res in ((t.get("search_results") or {}).get("results") or []):
+                    if res.get("url"):
+                        src.append((res.get("title", ""), res["url"]))
+            if text:
+                _record("search", True, f"groq:{model}")
+                return text, src
+            미지원만 = False
+            _record("search", False, f"groq:{model}", "빈 응답")
+            continue
+        if _is_model_gone(r.status_code, r.text) or _is_free_tier_block(r.status_code, r.text):
+            _note_unsupported("groq", model, r.status_code)
+            continue
+        미지원만 = False
+        _record("search", False, f"groq:{model}", f"HTTP {r.status_code} {r.text[:60]}")
+        break                   # 429(분당 한도) 등 → 20b도 같은 한도라 중단
+    if 미지원만 and models:
+        _SEARCH_UNSUPPORTED["groq"] = "무료 키 브라우저 검색 미지원"
+        print("  ℹ️ Groq 브라우저 검색: 무료 키로는 미지원 → RSS 헤드라인 + AI 정리로 대체")
+    return "", []
+
+
+def call_gemini_search(prompt: str, max_tokens: int = 600) -> tuple[str, list]:
+    """
+    실시간 웹 검색 + 요약. (이름은 하위 호환용 — v5.29부터 여러 회사를 순서대로 시도)
+
+      1) Gemini 구글 검색 연동
+      2) Groq gpt-oss 내장 브라우저 검색
+      3) 둘 다 안 되면 ("", []) → 호출한 쪽이 RSS 실제 헤드라인 + AI 정리로 대체
+
+    반환: (답변 텍스트, [(출처 제목, URL), ...])
+
+    [중학생 설명]
+    검색은 무료 요금제에서 막히는 경우가 많다. 그래서 되는 곳을 차례로 두드리고,
+    '요금제상 안 되는 것'은 고장으로 치지 않는다(괜한 경고 방지).
+    어디에서도 검색이 안 되면 진짜 기사 제목을 모아 AI가 정리하는 길로 간다.
+    """
+    load_dotenv()
+    announce_models()
+    for fn in (_gemini_search, _groq_browser_search):
+        text, src = fn(prompt, max_tokens)
+        if text:
+            return text, src
+    return "", []
+
+
+def search_status() -> str:
+    """검색 상태 한 줄 (check_keys·로그용)."""
+    s = AI_STATUS["search"]
+    if s["ok"]:
+        return f"작동 — {s['model']}"
+    if _SEARCH_UNSUPPORTED and not s["fail"]:
+        return "무료 키로는 미지원 (" + ", ".join(
+            f"{k}: {v}" for k, v in _SEARCH_UNSUPPORTED.items()) + ")"
+    return f"실패 — {s['last_err'] or '원인 미상'}"
 
 
 def _call_ai(system_prompt: str, user_content: str, max_tokens: int = 300) -> str:
