@@ -89,9 +89,8 @@
       "AI 전체": "ok"
     },
     "2026-12-31": {
-      "AI-검색": "ok",
+      "AI-검색": "fail",
       "AI-Groq": "ok",
-      "AI-Gemini": "ok",
       "수급": "ok",
       "VIX": "ok",
       "AI 전체": "ok"
