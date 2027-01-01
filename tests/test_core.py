@@ -1179,6 +1179,12 @@ class TestSlotGate:
         # 자정을 넘긴 밤 시간대는 전날 것
         assert decide(_kst(2027, 1, 5, 2, 0), {}) == ("night", "2027-01-04", 0)
 
+    def test_night_starts_at_half_past_midnight(self):
+        from slot_gate import decide
+        done = {"morning": "2027-01-04", "afternoon": "2027-01-04"}
+        slot, 날짜, 초 = decide(_kst(2027, 1, 4, 23, 30), done)
+        assert (slot, 날짜) == ("night", "2027-01-04") and 3600 <= 초 <= 3601
+
     def test_done_slot_is_skipped(self):
         from slot_gate import decide
         done = {"morning": "2027-01-04"}
@@ -1225,3 +1231,64 @@ class TestSlotGate:
                     보냄.append((날짜, slot))
                     끝 = t + timedelta(seconds=초, minutes=6)
             assert len(보냄) == len(set(보냄)) == 15
+
+
+# ═══════════════════════════════════════════════════════════
+# v5.33 매수 조건 비교 (entry_study)
+# ═══════════════════════════════════════════════════════════
+def _walk(seed, n=900, drift=0.0005):
+    r = np.random.default_rng(seed)
+    d = pd.bdate_range("2023-06-01", periods=n)
+    c = pd.Series(100 * np.cumprod(1 + r.normal(drift, 0.018, n)), index=d)
+    o = c.shift().fillna(100)
+    return pd.DataFrame({"Open": o, "High": np.maximum(o, c) * 1.006,
+                         "Low": np.minimum(o, c) * 0.994, "Close": c,
+                         "Volume": r.integers(1000, 5000, n).astype(float)})
+
+
+class TestEntryStudy:
+    PLAN = {"stop_pct": -5, "t1_pct": 12, "t2_pct": 25, "trail_pct": 8, "hold_bars": 21,
+            "order_bars": 3, "split": True, "buy_cost": 0.0015, "sell_cost": 0.0015}
+
+    def test_rules_do_not_see_future(self):
+        """뒤쪽 자료를 잘라내도 그 전날까지의 신호와 진입가는 같아야 한다."""
+        from entry_study import entry_prices, entry_rules
+        df, b = _walk(1), _walk(2)["Close"]
+        전체, 일부 = entry_rules(df, b), entry_rules(df.iloc[:600], b.iloc[:600])
+        assert len(전체) == 6
+        for k in 전체:
+            pd.testing.assert_series_equal(전체[k].iloc[:600], 일부[k], check_freq=False)
+        pd.testing.assert_series_equal(entry_prices(df).iloc[:600], entry_prices(df.iloc[:600]),
+                                       check_freq=False)
+
+    def test_trades_do_not_overlap_and_start_next_day(self):
+        from entry_study import backtest_rule
+        d = pd.bdate_range("2026-01-01", periods=60)
+        c = pd.Series(100.0, index=d)
+        c.iloc[10:] = 94.0                       # 11번째 날에 종가 손절
+        df = pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c})
+        신호 = pd.Series(False, index=d)
+        신호.iloc[[5, 7, 9]] = True              # 7·9일은 보유 중 → 세지 않는다
+        거래 = backtest_rule(df, 신호, pd.Series(100.0, index=d), self.PLAN)
+        assert len(거래) == 1 and 거래[0][0] == d[5] and -6.5 < 거래[0][1] < -6
+
+    def test_study_end_to_end(self, monkeypatch, tmp_path):
+        import entry_study as es
+        monkeypatch.setattr(es, "_FILE", str(tmp_path / "e.json"))
+        monkeypatch.setattr(es, "last_closed_date", lambda m: "2027-12-31")
+        assert es.study_due() is True
+        종목 = [{"ticker": f"T{i}", "name": "t", "market": "US"} for i in range(12)]
+        결과 = es.run_entry_study(종목, lambda t, period: _walk(sum(map(ord, t))), {})
+        assert 결과["종목수"] == 12 and len(결과["조건"]) == 6
+        기준 = 결과["조건"][0]
+        assert 기준["이름"] == es.BASE and not 기준["합격"]
+        assert all(r["n"] == r["앞"]["n"] + r["뒤"]["n"] for r in 결과["조건"])
+        assert "매수 조건 비교" in es.format_entry_study(결과)
+        assert es.study_due(결과["생성일"]) is False
+        assert es.study_due("2099-01-01") is True
+
+    def test_no_data_is_not_saved(self, monkeypatch, tmp_path):
+        import entry_study as es
+        monkeypatch.setattr(es, "_FILE", str(tmp_path / "e.json"))
+        결과 = es.run_entry_study([{"ticker": "T", "market": "US"}], lambda t, period: None, {})
+        assert es.format_entry_study(결과) == "" and es.study_due() is True

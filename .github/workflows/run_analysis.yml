@@ -7,7 +7,7 @@ on:
     #
     # GitHub 예약은 4~9시간씩 늦게 도착한다(실제 기록). 그래서 시각을 딱 맞춰
     # 한 번 예약하는 대신, 자주 깨워서 slot_gate.py가 판단하게 한다.
-    #   일찍 깸 → 09:00 / 15:30 / 23:30(KST)까지 기다렸다가 시작
+    #   일찍 깸 → 09:00 / 15:30 / 다음 날 00:30(KST)까지 기다렸다가 시작
     #   늦게 깸 → 아직 안 보낸 시간대면 바로 시작
     #   이미 보냄 → 몇 초 만에 종료
     # 알림 시각을 바꾸려면 여기가 아니라 slot_gate.py의 SLOTS를 고친다.
@@ -141,7 +141,7 @@ jobs:
           git add docs/
           # 성과 추적·헬스 로그도 커밋해야 누적됨 (없으면 매 실행 초기화)
           # 하나가 없어도 나머지는 저장되도록 파일마다 따로 담는다
-          for f in signal_log.json health_log.json signal_log_legacy.json variant_study.json run_state.json; do
+          for f in signal_log.json health_log.json signal_log_legacy.json variant_study.json entry_study.json run_state.json; do
             if [ -f "$f" ]; then git add -f "$f"; fi
           done
           if git diff --cached --quiet; then

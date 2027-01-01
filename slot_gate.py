@@ -31,7 +31,9 @@ _STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "run_stat
 SLOTS = {
     "morning":   (9, 0, 330),      # 09:00 → 늦어도 14:30 전까지
     "afternoon": (15, 30, 330),    # 15:30 → 늦어도 21:00 전까지
-    "night":     (23, 30, 390),    # 23:30 → 늦어도 다음 날 06:00 전까지
+    # 24시 30분 = 다음 날 00:30. 날짜는 전날 것으로 센다 (월요일 밤 = 화요일 00:30)
+    # 겨울엔 23:30이 미국 장이 막 열리는 시각이라 거래량이 없어서 1시간 늦췄다 (v5.33)
+    "night":     (24, 30, 330),    # 00:30 → 늦어도 06:00 전까지
 }
 
 # 예정 시각보다 이만큼(분) 일찍 깬 것까지만 기다린다. 더 이르면 다음 시도에 맡긴다.
@@ -66,7 +68,7 @@ def decide(now: datetime, state: dict, max_wait_min: int = MAX_WAIT_MIN):
     지금 무엇을 할지 정한다.
 
     반환: None(할 일 없음) 또는 (시간대, 날짜, 기다릴 초)
-    평일만 대상이다. 밤 시간대는 자정을 넘겨도 '시작한 날'의 것으로 센다.
+    평일만 대상이다. 밤 시간대는 자정을 넘긴 00:30이지만 '전날 밤'의 것으로 센다.
     """
     now = now.astimezone(_KST)
     대기 = []
@@ -75,7 +77,7 @@ def decide(now: datetime, state: dict, max_wait_min: int = MAX_WAIT_MIN):
         if 날.weekday() >= 5:      # 토·일
             continue
         for slot, (시, 분, 여유) in SLOTS.items():
-            시작 = datetime(날.year, 날.month, 날.day, 시, 분, tzinfo=_KST)
+            시작 = datetime(날.year, 날.month, 날.day, tzinfo=_KST) + timedelta(hours=시, minutes=분)
             if is_done(state, slot, 날.isoformat()):
                 continue
             남은초 = (시작 - now).total_seconds()
