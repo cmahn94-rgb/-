@@ -17,6 +17,9 @@ performance_tracker.py — 신호 성과 추적 시스템 (하이엔드 1순위)
   2. 다음 실행 시 → grade_pending_signals()로 미채점 신호를 현재가로 채점
   3. 리포트에 → get_performance_summary()로 누적 성적표 표시
 
+[v5.31 변경] 수익률은 모두 거래비용 차감 후 / 장이 끝난 일봉만 사용 /
+             시장 현지 날짜(기준봉일) 다음 날부터 채점
+
 [채점 규칙 — v5.27: 리포트가 안내한 매매 계획을 그대로 재현]
   - 체결: 진입가는 지정가. 주문 유효기간(기본 3거래일) 안에 주가가 내려와야 체결.
           시가가 진입가보다 낮게 열리면 그 시가에 체결(갭하락 반영).
@@ -37,6 +40,8 @@ import json
 import math
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+
+from strategy_utils import get_trade_costs, last_closed_date, signal_base_date
 
 _KST = ZoneInfo("Asia/Seoul")
 _LOG_FILENAME = "signal_log.json"
@@ -76,7 +81,7 @@ def _save_log(data: dict) -> bool:
 # 채점 로직 버전 — 이 값이 바뀌면 이전 기록은 새 기준으로 다시 채점된다
 # (가격 데이터로 처음부터 다시 계산하므로 손실 없이 재채점 가능)
 # ════════════════════════════════════════════════════════════════
-GRADING_VERSION = "v5.27"
+GRADING_VERSION = "v5.31"
 
 # 결과 판정 기준: 이 % 이내면 '중립' (수수료·오차 수준)
 _NEUTRAL_BAND = 0.5
@@ -114,6 +119,7 @@ def build_plan(sig: dict, settings: dict | None = None) -> dict:
     s = settings or {}
     진입 = _f(sig.get("진입가"))
     전략 = sig.get("전략", "안정")
+    매수비용, 매도비용 = get_trade_costs(s, sig.get("market", ""))   # v5.31
 
     # 손절 %: 기록된 손절가가 있으면 그것을 진입가 대비 %로 환산
     손절가 = _f(sig.get("손절가"))
@@ -131,7 +137,7 @@ def build_plan(sig: dict, settings: dict | None = None) -> dict:
             "trail_pct": _f(sig.get("트레일링"), _f(s.get("M_TRAIL"), 3.0)),
             "hold_bars": int(_f(sig.get("보유거래일"), _f(s.get("M_HOLD_DAYS"), 2))),
             "order_bars": int(_f(sig.get("주문유효일"), 1)),
-            "split": False,
+            "split": False, "buy_cost": 매수비용, "sell_cost": 매도비용,
         }
 
     # 안정 전략: 분할 매도 계획
@@ -147,15 +153,16 @@ def build_plan(sig: dict, settings: dict | None = None) -> dict:
         "trail_pct": _f(sig.get("트레일링"), _f(s.get("TRAILING_STOP"), 8.0)),
         "hold_bars": max(1, hold),
         "order_bars": int(_f(sig.get("주문유효일"), _f(s.get("ENTRY_ORDER_VALID_DAYS"), 3))),
-        "split": True,
+        "split": True, "buy_cost": 매수비용, "sell_cost": 매도비용,
     }
 
 
-def _bars_after(df, 발생일_str: str):
+def _bars_after(df, 발생일_str: str, 마감일_str: str | None = None):
     """
     신호 발생일 '다음 날'부터의 일봉만 잘라 정리한다.
     - 종가가 비어있는(NaN) 줄 제거 → 장중 미완성 봉 때문에 수익률이 nan 되던 버그 차단
     - 고가/저가/시가가 없으면 종가로 대체
+    - 마감일_str을 주면 그날까지만 사용 → 장중 가격을 종가로 착각하지 않는다 (v5.31)
     """
     import pandas as pd
     if df is None or len(df) == 0 or "Close" not in df.columns:
@@ -172,13 +179,14 @@ def _bars_after(df, 발생일_str: str):
         if getattr(idx, "tz", None) is not None:
             idx = idx.tz_localize(None)
         발생 = datetime.strptime(발생일_str, "%Y-%m-%d").date()
-        mask = [d.date() > 발생 for d in idx]
+        마감 = datetime.strptime(마감일_str, "%Y-%m-%d").date() if 마감일_str else None
+        mask = [d.date() > 발생 and (마감 is None or d.date() <= 마감) for d in idx]
         return out[mask]
     except Exception:
         return None
 
 
-def simulate_trade(bars, 진입가: float, plan: dict) -> dict:
+def _simulate_gross(bars, 진입가: float, plan: dict) -> dict:
     """
     일봉을 하루씩 넘기며 매매 계획대로 체결·청산을 재현한다. (채점 엔진의 심장)
 
@@ -270,6 +278,24 @@ def simulate_trade(bars, 진입가: float, plan: dict) -> dict:
     return {"상태": "보유중", "수익률": None, "청산일": None, "사유": "보유중"}
 
 
+def simulate_trade(bars, 진입가: float, plan: dict) -> dict:
+    """
+    매매를 재현한 뒤 수수료·슬리피지·거래세를 뺀 '실제 손에 남는' 수익률을 돌려준다.
+
+    [중학생 설명] (v5.31)
+    100만 원어치를 사면 수수료만큼 돈이 더 들고, 팔 때는 수수료와 세금을 떼인다.
+    비용을 빼지 않으면 성적표가 실제보다 좋게 나온다.
+    plan에 비용이 없으면 0으로 계산한다.
+    """
+    r = _simulate_gross(bars, 진입가, plan)
+    if r["상태"] == "청산" and _is_num(r["수익률"]):
+        매수비용 = _f(plan.get("buy_cost"))
+        매도비용 = _f(plan.get("sell_cost"))
+        r["비용전수익률"] = r["수익률"]
+        r["수익률"] = ((1 + r["수익률"] / 100) * (1 - 매도비용) / (1 + 매수비용) - 1) * 100
+    return r
+
+
 def _verdict(수익률: float) -> str:
     """최종 수익률 → 승/패/중립."""
     if 수익률 > _NEUTRAL_BAND:
@@ -280,7 +306,7 @@ def _verdict(수익률: float) -> str:
 
 
 # ── 기록 ─────────────────────────────────────────────────────────
-def record_signals(신호목록: list, 전략: str = "안정", 국면: str = "") -> int:
+def record_signals(신호목록: list, 전략: str = "안정", 국면: "str | dict" = "") -> int:
     """
     신호를 로그에 기록한다.
 
@@ -310,11 +336,13 @@ def record_signals(신호목록: list, 전략: str = "안정", 국면: str = "")
         rec = {
             "id":         f"{오늘}_{ticker}_{전략}",
             "날짜":       오늘,
+            "기준봉일":   signal_base_date(sig.get("market", "")),   # v5.31: 현지 기준
             "ticker":     ticker,
             "name":       sig.get("name", ""),
             "market":     sig.get("market", ""),
             "전략":       전략,
-            "국면":       국면,
+            # 국면이 dict면 그 종목 시장의 국면을 적는다 (v5.31)
+            "국면":       (국면.get(sig.get("market", ""), "") if isinstance(국면, dict) else 국면),
             "진입가":     round(_f(sig.get("진입가")), 4),
             "목표가":     round(_f(sig.get("목표가")), 4),
             "손절가":     round(_f(sig.get("손절가")), 4),
@@ -394,7 +422,8 @@ def grade_pending_signals(가격조회함수, settings: dict | None = None) -> d
                 가격캐시[t] = 가격조회함수(t, period="1y")
             except Exception:
                 가격캐시[t] = None
-        bars = _bars_after(가격캐시[t], sig["날짜"])
+        bars = _bars_after(가격캐시[t], sig.get("기준봉일") or sig["날짜"],
+                           last_closed_date(sig.get("market", "")))
         if bars is None:
             continue
 
@@ -415,6 +444,8 @@ def grade_pending_signals(가격조회함수, settings: dict | None = None) -> d
         sig["채점일"] = 오늘.strftime("%Y-%m-%d")
         sig["청산일"] = r["청산일"]
         sig["청산사유"] = r["사유"]
+        if _is_num(r.get("비용전수익률")):
+            sig["비용전수익률"] = round(r["비용전수익률"], 2)
         변경 = True
         if 재채점:
             통계["재채점"] += 1
@@ -444,6 +475,21 @@ def grade_pending_signals(가격조회함수, settings: dict | None = None) -> d
     if 변경 or 통계["중복"]:
         _save_log(data)
     return 통계
+
+
+def regrade_if_outdated(가격조회함수, settings: dict | None = None) -> bool:
+    """
+    예전 기준으로 채점된 기록이 있으면 리포트를 쓰기 '전에' 먼저 다시 채점한다. (v5.31)
+
+    [중학생 설명]
+    채점 기준이 바뀐 첫 실행에서는 새 성적이 아직 없어서 '매수 비권장' 경고가
+    빠질 수 있다. 경고 없이 매수 신호만 보이면 위험하므로 재채점을 앞당긴다.
+    """
+    if any(s.get("상태") == "채점완료" and s.get("채점버전") not in (None, GRADING_VERSION)
+           for s in _load_log()["signals"]):
+        grade_pending_signals(가격조회함수, settings)
+        return True
+    return False
 
 
 # ── 통계 ─────────────────────────────────────────────────────────
@@ -543,7 +589,7 @@ def format_performance_line(summary: dict) -> str:
             f"  아직 채점된 신호가 없습니다 (보유중 {summary['보유중']}건).\n"
             "  신호 발생 후 목표/손절 도달 또는 보유기한 경과 시 채점됩니다.\n"
         )
-    줄 = ["📈 *실전 성과 추적* (최근 90일 청산 기준)"]
+    줄 = ["📈 *실전 성과 추적* (최근 90일 청산 기준, 비용 차감 후)"]
     for 전략, 아이콘 in (("안정", "🛡️"), ("모멘텀", "⚡")):
         r = summary[전략]
         if r["채점수"] > 0:
@@ -584,7 +630,8 @@ def run_variant_study(가격조회함수, settings: dict | None = None) -> dict:
                 가격캐시[t] = 가격조회함수(t, period="1y")
             except Exception:
                 가격캐시[t] = None
-        return _bars_after(가격캐시[t], sig["날짜"])
+        return _bars_after(가격캐시[t], sig.get("기준봉일") or sig["날짜"],
+                           last_closed_date(sig.get("market", "")))
 
     variants = {"안정": [], "모멘텀": []}
     cur_s = (_f(s.get("STOP_LOSS"), -5), _f(s.get("TARGET_1"), 12), "분할")
@@ -617,7 +664,9 @@ def run_variant_study(가격조회함수, settings: dict | None = None) -> dict:
             for x, b in bars_list:
                 if b is None:
                     continue
-                r = simulate_trade(b, _f(x.get("진입가")), v)
+                매수비용, 매도비용 = get_trade_costs(s, x.get("market", ""))
+                r = simulate_trade(b, _f(x.get("진입가")),
+                                   {**v, "buy_cost": 매수비용, "sell_cost": 매도비용})
                 if r["상태"] == "청산" and _is_num(r["수익률"]):
                     rets.append(r["수익률"])
             st = _trade_stats(rets)
@@ -658,7 +707,7 @@ def format_variant_study(study: dict, min_n: int = 20) -> str:
 
 def record_and_grade(신호_종목_요약: list, 모멘텀_결과_맵: dict,
                      가격조회함수, settings: dict | None = None,
-                     국면: str = "") -> dict:
+                     국면: "str | dict" = "") -> dict:
     """
     신호 기록 + 채점을 한 번에 처리하는 통합 헬퍼. (scheduler_job 호출용)
     반환: grade_pending_signals의 채점 통계

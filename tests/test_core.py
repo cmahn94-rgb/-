@@ -974,3 +974,89 @@ class TestSearchFallbackChain:
         assert ai.call_gemini_search("q") == ("", [])
         assert ai.AI_STATUS["search"]["fail"] >= 1
         assert "실패" in ai.search_status()
+
+
+# ═══════════════════════════════════════════════════════════
+# v5.31 거래비용 · 시장별 날짜 · 시장별 국면
+# ═══════════════════════════════════════════════════════════
+def _kst(y, m, d, h, mi=0):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    return datetime(y, m, d, h, mi, tzinfo=ZoneInfo("Asia/Seoul"))
+
+
+class TestV531:
+    def test_costs_deducted(self):
+        from performance_tracker import build_plan, simulate_trade
+        sig = {"진입가": 100, "목표가": 105, "손절가": 97.5, "전략": "모멘텀", "market": "KR"}
+        r = simulate_trade(_bars([100, 106]), 100, build_plan(sig, {}))
+        assert abs(r["비용전수익률"] - 5) < 0.01
+        assert abs(r["수익률"] - ((1.05 * (1 - 0.0035) / 1.0015 - 1) * 100)) < 0.01
+
+    def test_us_signal_after_midnight_kst(self):
+        from strategy_utils import signal_base_date
+        # 한국 1/6 05:52 = 뉴욕 1/5 15:52(장중) → 1/6 미국장부터 채점
+        assert signal_base_date("US", _kst(2027, 1, 6, 5, 52)) == "2027-01-05"
+        # 한국 1/6 14:00 = 뉴욕 1/6 00:00(개장 전) → 1/6 미국장부터 채점
+        assert signal_base_date("US", _kst(2027, 1, 6, 14, 0)) == "2027-01-05"
+
+    def test_kr_signal_before_and_during_session(self):
+        from strategy_utils import signal_base_date
+        assert signal_base_date("KR", _kst(2027, 1, 6, 5, 52)) == "2027-01-05"
+        assert signal_base_date("KR", _kst(2027, 1, 6, 13, 0)) == "2027-01-06"
+
+    def test_last_closed_date(self):
+        from strategy_utils import last_closed_date
+        assert last_closed_date("KR", _kst(2027, 1, 6, 13, 0)) == "2027-01-05"
+        assert last_closed_date("KR", _kst(2027, 1, 6, 16, 0)) == "2027-01-06"
+        assert last_closed_date("US", _kst(2027, 1, 6, 0, 16)) == "2027-01-04"
+        assert last_closed_date("US", _kst(2027, 7, 6, 5, 30)) == "2027-07-05"   # 서머타임
+        assert last_closed_date("CRYPTO", _kst(2027, 1, 6, 13, 0)) == "2027-01-05"
+
+    def test_unfinished_bar_excluded(self):
+        from performance_tracker import _bars_after
+        b = _bars_after(_bars([100, 101, 90]), "2026-09-30", "2026-10-02")
+        assert list(b["Close"]) == [100, 101]
+
+    def test_phase_is_per_market(self, monkeypatch):
+        import numpy as np, pandas as pd
+        import market_phase as mp
+        idx = pd.date_range("2026-01-01", periods=250)
+        up = pd.DataFrame({"Close": np.linspace(100, 200, 250)}, index=idx)
+        down = pd.DataFrame({"Close": np.linspace(200, 100, 250)}, index=idx)
+        monkeypatch.setattr(mp, "_get_price",
+                            lambda t, period="1y": {"^GSPC": up, "^KS11": down}.get(t))
+        monkeypatch.setattr(mp, "_get_vix_fred", lambda: 15.0)
+        monkeypatch.setattr(mp, "_get_usdkrw", lambda: (1300.0, "횡보"))
+        kr, us = mp.detect_market_phase("KR"), mp.detect_market_phase("US")
+        assert kr.score_threshold > us.score_threshold
+        assert us.phase in (mp.Phase.STRONG_BULL, mp.Phase.MILD_BULL)
+
+    def test_analyze_one_uses_own_market_threshold(self, monkeypatch):
+        import scheduler_job as sj
+        받은값 = {}
+        monkeypatch.setattr(sj, "get_price_data", lambda *a, **k: None)
+        monkeypatch.setattr(sj, "calc_signals",
+                            lambda t, n, m, s: 받은값.update({m: s["BUY_SCORE_THRESHOLD"]}))
+        import data_quality
+        monkeypatch.setattr(data_quality, "check_price_data",
+                            lambda *a, **k: {"심각도": "정상", "문제": ""})
+        원본 = {"BUY_SCORE_THRESHOLD": 4, "THRESHOLD_BY_MARKET": {"KR": 4, "US": 2}}
+        for m in ("KR", "US"):
+            sj.analyze_one({"ticker": "T", "name": "t", "market": m}, 원본)
+        assert 받은값 == {"KR": 4, "US": 2}
+        assert 원본["BUY_SCORE_THRESHOLD"] == 4
+
+    def test_portfolio_hidden_by_default(self):
+        from config import load_settings
+        assert float(load_settings().get("SHOW_PORTFOLIO", 0)) == 0
+
+    def test_regrade_before_report_only_when_outdated(self, monkeypatch):
+        import performance_tracker as pt
+        호출 = []
+        monkeypatch.setattr(pt, "grade_pending_signals", lambda *a: 호출.append(1))
+        for 버전, 기대 in (("v5.27", True), (pt.GRADING_VERSION, False)):
+            monkeypatch.setattr(pt, "_load_log", lambda v=버전: {
+                "signals": [{"상태": "채점완료", "채점버전": v}]})
+            assert pt.regrade_if_outdated(None, {}) is 기대
+        assert len(호출) == 1

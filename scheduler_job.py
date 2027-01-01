@@ -96,6 +96,12 @@ def analyze_one(종목, settings):
     name   = 종목["name"]
     market = 종목["market"]
 
+    # [v5.31] 종목이 속한 시장의 국면 임계값을 쓴다.
+    # settings는 여러 스레드가 함께 쓰므로 원본을 고치지 않고 복사본을 만든다.
+    _임계값 = (settings.get("THRESHOLD_BY_MARKET") or {}).get(market)
+    if _임계값 is not None:
+        settings = {**settings, "BUY_SCORE_THRESHOLD": _임계값}
+
     # ── 데이터 품질 게이트 (하이엔드): 신호 계산 전 검사 ──────────
     # 0원·비현실적 급변·거래정지 데이터면 신호 계산에서 제외.
     try:
@@ -1239,7 +1245,10 @@ def run_analysis(include_crypto=True, include_markets=None):
 
     settings   = load_settings()
     종목목록   = load_stocks()
-    포트폴리오 = load_portfolio()
+    # [v5.31] 리포트는 누구나 볼 수 있는 페이지에 올라간다.
+    # SHOW_PORTFOLIO=1로 직접 켜지 않으면 보유 종목을 읽지도, 표시하지도 않는다.
+    보유_표시 = float(settings.get("SHOW_PORTFOLIO", 0) or 0) == 1
+    포트폴리오 = load_portfolio() if 보유_표시 else []
 
     # 시장 필터: include_markets 지정 시 해당 시장 종목만 분석
     if include_markets is not None:
@@ -1328,12 +1337,22 @@ def run_analysis(include_crypto=True, include_markets=None):
 
     # ── 시장 국면 감지 → 동적 임계값 설정 ──────────────────────
     print("  🔭 시장 국면 감지 중...")
+    us_phase_result = None
     try:
         phase_result = detect_market_phase(market="KR")
         # settings의 BUY_SCORE_THRESHOLD를 국면별 값으로 덮어씀
         settings["BUY_SCORE_THRESHOLD"] = phase_result.score_threshold
         print(f"  {phase_result.phase.value} | 임계값: {phase_result.score_threshold}점 | "
               f"RSI:{phase_result.rsi:.0f} VIX:{phase_result.vix:.1f}")
+        # [v5.31] 미국은 S&P500으로 따로 판단 → 종목마다 자기 시장의 임계값 사용
+        us_phase_result = detect_market_phase(market="US")
+        _kr, _us = phase_result.score_threshold, us_phase_result.score_threshold
+        settings["THRESHOLD_BY_MARKET"] = {
+            "KR": _kr, "US": _us,
+            # 크립토는 전용 국면이 없어 기존처럼 둘 중 더 엄격한 값을 쓴다
+            "CRYPTO": max(_kr, _us), "CRYPTO_KRW": max(_kr, _us),
+        }
+        print(f"  🇺🇸 {us_phase_result.phase.value} | 임계값: {_us}점")
     except Exception as e:
         print(f"  ⚠️ 국면 감지 실패 → settings 기본값 사용: {e}")
         phase_result = None
@@ -1360,10 +1379,13 @@ def run_analysis(include_crypto=True, include_markets=None):
                           "📉" if phase_result.usdkrw_trend == "하락" else "➡️")
             환율_표시 = f" | 💱 {phase_result.usdkrw:,.0f}원 {환율_아이콘}"
         리포트 += (
-            f"시장 국면: {phase_result.phase.value} "
+            f"🇰🇷 한국 국면: {phase_result.phase.value} "
             f"| 매수 임계값: {phase_result.score_threshold}점{환율_표시}\n"
             f"자금배분 권장: {배분}\n"
         )
+        if us_phase_result is not None:
+            리포트 += (f"🇺🇸 미국 국면: {us_phase_result.phase.value} "
+                       f"| 매수 임계값: {us_phase_result.score_threshold}점\n")
     리포트 += "─────────────────────────\n"
 
     # ── 시장 주요 이슈 브리핑 (알림 최상단) ─────────────────
@@ -1382,6 +1404,14 @@ def run_analysis(include_crypto=True, include_markets=None):
         )
         리포트 += f"(트리거: {경고_문구})\n"
         리포트 += "─────────────────────────\n"
+
+    # ── [v5.31] 채점 기준이 바뀌었으면 리포트를 쓰기 전에 먼저 재채점 ──
+    try:
+        import performance_tracker as _pt0
+        if _pt0.regrade_if_outdated(get_price_data, settings):
+            print("  🔁 채점 기준 변경 → 과거 신호를 먼저 재채점")
+    except Exception as _e:
+        print(f"  ⚠️ 사전 재채점 실패: {_e}")
 
     # ── 섹션 생성 ────────────────────────────────────────────
     (매수신호_섹션, 크립토_섹션, 매도신호_섹션, 신호_종목_요약,
@@ -1475,7 +1505,8 @@ def run_analysis(include_crypto=True, include_markets=None):
     # 인라인 로직은 performance_tracker.record_and_grade로 추출 (v5.19 리팩토링)
     try:
         import performance_tracker as _pt
-        _국면 = phase_result.phase.value if phase_result else ""
+        _국면 = {"KR": phase_result.phase.value if phase_result else "",
+                 "US": us_phase_result.phase.value if us_phase_result else ""}
         _채점 = _pt.record_and_grade(신호_종목_요약, 모멘텀_결과_맵, get_price_data,
                                      settings=settings, 국면=_국면)
         if _채점.get("재채점"):

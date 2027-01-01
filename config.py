@@ -65,9 +65,7 @@ def create_default_files():
     # 형식: 티커, 보유수량, 평단가, 통화 (암호화폐는 소수점 수량 허용)
     if not os.path.exists("portfolio.txt"):
         with open("portfolio.txt", "w", encoding="utf-8") as f:
-            f.write("005930.KS,10,75000,KRW\n")
-            f.write("NVDA,5,880.00,USD\n")
-            f.write("BTC-USD,0.05,62000.00,USD\n")
+            f.write("# 형식: 티커,보유수량,평단가,통화  (공개 저장소라면 실제 값을 적지 말 것)\n")
         print("✅ portfolio.txt 파일 생성 완료")
 
     # .gitignore: Git 버전 관리에서 제외할 파일 목록

@@ -71,7 +71,7 @@ def detect_market_phase(market: str = "KR", current_vix: float | None = None) ->
 
     [개선 내용]
     - KR 실행: KOSPI(^KS11) 기준 국면 감지
-    - US 실행 (23:30): S&P500 기준 국면도 함께 감지 → 더 엄격한 쪽 적용
+    - US (v5.31): S&P500만으로 따로 판단. 한국장 사정이 미국 종목에 섞이지 않는다.
     - VIX: scheduler_job이 미리 주입한 current_vix를 우선 사용.
            없으면 ^VIX 직접 다운로드 시도 (period="5d" 캐시 활용).
            ^VIX도 실패하면 0으로 처리.
@@ -116,6 +116,24 @@ def detect_market_phase(market: str = "KR", current_vix: float | None = None) ->
                 if _fred_vix is not None and _fred_vix > 0:
                     vix = _fred_vix
 
+        # ── [v5.31] US 전용: S&P500 + VIX만으로 판단하고 끝낸다 ──────
+        if market == "US":
+            if sp_df is not None and len(sp_df) >= 60:
+                sp_close = sp_df["Close"].squeeze()
+                sp_ma20s = sp_close.rolling(20).mean()
+                ma20 = _safe_float(sp_ma20s.iloc[-1])
+                ma60 = _safe_float(sp_close.rolling(60).mean().iloc[-1])
+                rsi  = _safe_float(_calc_rsi(sp_close, 14).iloc[-1])
+                bear_score = _calc_bear_score_from_data(sp_df, None, vix_df)
+                phase = _classify(_safe_float(sp_close.iloc[-1]), ma20, ma60,
+                                  _safe_float(sp_ma20s.iloc[-6]), rsi, vix, bear_score)
+            else:
+                print("⚠️ S&P500 데이터 부족 → 횡보 기본값 적용")
+            cfg = PHASE_CONFIG[phase]
+            return PhaseResult(phase=phase, score_threshold=cfg["score_threshold"],
+                               description=cfg["description"], ma20=ma20, ma60=ma60,
+                               rsi=rsi, vix=vix, bear_score=bear_score, us_phase=phase)
+
         # ── 2) KR 기준 국면 ──────────────────────────────────────
         ks_df = _get_price("^KS11", period="1y")
 
@@ -149,26 +167,6 @@ def detect_market_phase(market: str = "KR", current_vix: float | None = None) ->
         else:
             print("⚠️ KOSPI 데이터 부족 → 횡보 기본값 적용")
             phase = Phase.SIDEWAYS
-
-        # ── 3) US 기준 국면 (미국장 시간대에만) ─────────────────
-        # 23:30 KST = 미국 장 중반. 미국 종목 분석 시 US 국면도 체크.
-        now_h = datetime.now(ZoneInfo("Asia/Seoul")).hour
-        is_us_session = (now_h >= 22 or now_h < 6)
-
-        if is_us_session and sp_df is not None and len(sp_df) >= 60:
-            sp_close = sp_df["Close"].squeeze()
-            sp_ma20  = _safe_float(sp_close.rolling(20).mean().iloc[-1])
-            sp_ma60  = _safe_float(sp_close.rolling(60).mean().iloc[-1])
-            sp_ma20_series = sp_close.rolling(20).mean()
-            sp_ma20_5d = _safe_float(
-                sp_ma20_series.iloc[-6] if len(sp_ma20_series) >= 6 else sp_ma20_series.iloc[0]
-            )
-            sp_current = _safe_float(sp_close.iloc[-1])
-            sp_rsi = _safe_float(_calc_rsi(sp_close, 14).iloc[-1])
-            us_phase = _classify(sp_current, sp_ma20, sp_ma60, sp_ma20_5d, sp_rsi, vix, bear_score)
-
-            # 미국장에서는 KR/US 중 더 보수적인 국면 적용
-            phase = _more_conservative(phase, us_phase)
 
     except Exception as e:
         print(f"⚠️ 시장 국면 감지 오류: {e}")
