@@ -1327,6 +1327,11 @@ class TestEntryStudy:
         assert len(전체) == 6
         for k in 전체:
             pd.testing.assert_series_equal(전체[k].iloc[:600], 일부[k], check_freq=False)
+        from entry_study import momentum_rules
+        전체, 일부 = momentum_rules(df, b, {}), momentum_rules(df.iloc[:600], b.iloc[:600], {})
+        assert len(전체) == 5
+        for k in 전체:
+            pd.testing.assert_series_equal(전체[k].iloc[:600], 일부[k], check_freq=False)
         pd.testing.assert_series_equal(entry_prices(df).iloc[:600], entry_prices(df.iloc[:600]),
                                        check_freq=False)
 
@@ -1340,6 +1345,34 @@ class TestEntryStudy:
         신호.iloc[[5, 7, 9]] = True              # 7·9일은 보유 중 → 세지 않는다
         거래 = backtest_rule(df, 신호, pd.Series(100.0, index=d), self.PLAN)
         assert len(거래) == 1 and 거래[0][0] == d[5] and -6.5 < 거래[0][1] < -6
+        지수 = pd.Series(range(100, 160), index=d, dtype=float)      # 5일째 105 → 10일째 110
+        assert abs(backtest_rule(df, 신호, None, self.PLAN, 지수)[0][2] - 100 * 5 / 105) < 1e-9
+
+    def test_next_open_buys_what_limit_misses(self):
+        """바로 오르는 종목은 낮은 지정가로는 못 사지만 시가로는 산다."""
+        from entry_study import backtest_rule
+        d = pd.bdate_range("2026-01-01", periods=60)
+        c = pd.Series(np.linspace(100, 160, 60), index=d)
+        df = pd.DataFrame({"Open": c, "High": c, "Low": c, "Close": c})
+        신호 = pd.Series([True] + [False] * 59, index=d)
+        assert backtest_rule(df, 신호, c * 0.97, self.PLAN) == []
+        assert backtest_rule(df, 신호, None, {**self.PLAN, "order_bars": 1})[0][1] > 10
+
+    def test_momentum_rule_matches_live_signal(self, monkeypatch):
+        """연구용 계산이 실제 모멘텀 신호(momentum.py)와 같은 날 켜져야 한다."""
+        import momentum
+        from entry_study import M_CURRENT, momentum_rules
+        df, b = _walk(8, drift=0.001), _walk(28)["Close"]
+        df.loc[df.index[::3], "Volume"] *= 4
+        s = {"M_DAY_GAIN": 0.5, "M_RS_THRESHOLD": 0.5, "M_VOL_MULT": 1.2}
+        신호 = momentum_rules(df, b, s)[M_CURRENT]
+        켜짐 = 0
+        for i in range(400, 900):
+            monkeypatch.setattr(momentum, "get_price_data", lambda *a, i=i, **k: df.iloc[:i + 1])
+            실제 = momentum.calc_momentum_signal("T", "t", "US", {**s, "BENCH_US_CLOSE": b.iloc[:i + 1]})
+            assert 실제["충족"] == bool(신호.iloc[i])
+            켜짐 += 실제["충족"]
+        assert 켜짐 >= 20
 
     def test_study_end_to_end(self, monkeypatch, tmp_path):
         import entry_study as es
@@ -1347,12 +1380,14 @@ class TestEntryStudy:
         monkeypatch.setattr(es, "last_closed_date", lambda m: "2027-12-31")
         assert es.study_due() is True
         종목 = [{"ticker": f"T{i}", "name": "t", "market": "US"} for i in range(12)]
+        종목[0]["market"] = "KR"
         결과 = es.run_entry_study(종목, lambda t, period: _walk(sum(map(ord, t))), {})
-        assert 결과["종목수"] == 12 and len(결과["조건"]) == 6
-        기준 = 결과["조건"][0]
-        assert 기준["이름"] == es.BASE and not 기준["합격"]
-        assert all(r["n"] == r["앞"]["n"] + r["뒤"]["n"] for r in 결과["조건"])
-        assert "매수 조건 비교" in es.format_entry_study(결과)
+        assert 결과["종목수"] == 12 and len(결과["묶음"]) == 4
+        for g in 결과["묶음"]:
+            assert g["조건"][0]["이름"] == es.BASE and not g["조건"][0]["합격"]
+            assert all(r["n"] == r["앞"]["n"] + r["뒤"]["n"] for r in g["조건"])
+        글 = es.format_entry_study(결과)
+        assert "모멘텀 · 국내" in 글 and "다음 날 시가" in 글 and "지수 대비" in 글
         assert es.study_due(결과["생성일"]) is False
         assert es.study_due("2099-01-01") is True
 
@@ -1361,3 +1396,25 @@ class TestEntryStudy:
         monkeypatch.setattr(es, "_FILE", str(tmp_path / "e.json"))
         결과 = es.run_entry_study([{"ticker": "T", "market": "US"}], lambda t, period: None, {})
         assert es.format_entry_study(결과) == "" and es.study_due() is True
+
+    def test_index_must_be_beaten_to_pass(self):
+        import entry_study as es
+        d = pd.bdate_range("2026-01-01", periods=100)
+        def 표(지수):
+            return es._summarize({es.BASE: [(x, 0.1, 지수) for x in d],
+                                  "후보": [(x, 1.0, 지수) for x in d]}, d[50])
+        빈글 = es.format_entry_study({"기간": "", "종목수": 1, "묶음": [
+            {"제목": "x", "조건": es._summarize({es.BASE: [(d[0], 0.1, None)], "후보": []}, d[50])}]})
+        assert "후보: 거래 없음" in 빈글
+        assert 표(0.5)[1]["합격"] is True and 표(2.0)[1]["합격"] is False
+
+    def test_live_index_comparison(self, monkeypatch):
+        import performance_tracker as pt
+        오늘 = pd.Timestamp(datetime.now(timezone(timedelta(hours=9))).date())
+        d = pd.date_range(end=오늘, periods=10)
+        monkeypatch.setattr(pt, "_load_log", lambda: {"signals": [{
+            "전략": "모멘텀", "market": "KR", "상태": "채점완료", "채점버전": pt.GRADING_VERSION,
+            "날짜": str(d[0].date()), "청산일": str(d[9].date()), "수익률": 1.0}]})
+        글 = pt.format_index_comparison({"BENCH_KR_CLOSE": pd.Series(np.linspace(100, 103, 10), index=d)})
+        assert "내 신호 +1.00% vs 지수 +3.00%" in 글 and "지수보다 못함" in 글
+        assert pt.format_index_comparison({}) == ""

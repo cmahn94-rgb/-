@@ -1485,6 +1485,7 @@ def run_analysis(include_crypto=True, include_markets=None):
         import performance_tracker as _pt
         _summary = _pt.get_performance_summary(최근일수=90)
         리포트 += "\n" + _pt.format_performance_line(_summary)
+        리포트 += _pt.format_index_comparison(settings)   # v5.35: 지수보다 나은가
         리포트 += "─────────────────────────\n"
     except Exception:
         pass
@@ -1577,18 +1578,18 @@ def run_analysis(include_crypto=True, include_markets=None):
     except Exception as _e:
         print(f"  ⚠️ 성과 추적 오류: {_e}")
 
-    # ── [v5.33] 안정 전략 매수 조건 비교: 일주일에 한 번 (5년치 주가) ──
+    # ── [v5.35] 두 전략의 사는 방법 비교: 일주일에 한 번 (5년치 주가) ──
     try:
         import entry_study as _es
         if _es.study_due():
-            print("  🧪 매수 조건 비교 중 (5년치 주가, 주 1회)...")
+            print("  🧪 사는 방법 비교 중 (5년치 주가, 주 1회)...")
             # 아침·오후 실행은 국내 종목만 보지만, 비교는 항상 전체 종목으로 한다
             _est = _es.format_entry_study(_es.run_entry_study(load_stocks(), get_price_data, settings))
             if _est:
                 print(_est)
                 리포트 += "\n" + _est + "─────────────────────────\n"
     except Exception as _e:
-        print(f"  ⚠️ 매수 조건 비교 오류: {_e}")
+        print(f"  ⚠️ 사는 방법 비교 오류: {_e}")
 
     # ── 수급 소스 진단 요약 1회 출력 (한국 flow 축 작동 여부 판별) ──
     try:

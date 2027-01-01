@@ -607,6 +607,39 @@ def format_performance_line(summary: dict) -> str:
     return "\n".join(줄) + "\n"
 
 
+def format_index_comparison(settings: dict, 최근일수: int = 90) -> str:
+    """
+    실전 거래와 '같은 기간 지수를 들고 있었을 때'를 비교한 글. (v5.35)
+
+    [중학생 설명]
+    1% 벌었어도 그동안 지수가 3% 올랐다면 진 것이다. 반대로 1% 잃었어도
+    지수가 4% 내렸다면 잘 버틴 것이다. 그래서 거래마다 같은 날짜의 지수와 견준다.
+    """
+    import pandas as pd
+    from strategy_utils import get_benchmark_close, regime_ref_date
+    cutoff = (datetime.now(_KST) - timedelta(days=최근일수)).strftime("%Y-%m-%d")
+    data, 줄 = _load_log(), []
+    for 전략, 아이콘 in (("안정", "🛡️"), ("모멘텀", "⚡")):
+        내것, 지수것 = [], []
+        for t in _closed_trades(전략, data):
+            bench = get_benchmark_close(settings, t.get("market", ""))
+            if bench is None or not t.get("청산일") or t["청산일"] < cutoff:
+                continue
+            b = bench.dropna()
+            if getattr(b.index, "tz", None) is not None:
+                b = pd.Series(b.values, index=b.index.tz_localize(None))
+            시작 = b[b.index <= pd.Timestamp(regime_ref_date(t))]
+            끝 = b[b.index <= pd.Timestamp(t["청산일"])]
+            if len(시작) and len(끝):
+                내것.append(t["수익률"])
+                지수것.append((float(끝.iloc[-1]) / float(시작.iloc[-1]) - 1) * 100)
+        if 내것:
+            나, 지수 = sum(내것) / len(내것), sum(지수것) / len(지수것)
+            줄.append(f"  {아이콘} {전략}: 내 신호 {나:+.2f}% vs 지수 {지수:+.2f}% "
+                      f"→ {'지수보다 나음' if 나 > 지수 else '지수보다 못함'} ({len(내것)}건)")
+    return "  📏 같은 기간 지수와 비교 (건당 평균)\n" + "\n".join(줄) + "\n" if 줄 else ""
+
+
 # ── 파라미터 비교 연구 (섀도 채점) ───────────────────────────────
 def _regime_filter_study(거래: list, settings: dict) -> list:
     """

@@ -1,10 +1,17 @@
 """
-entry_study.py — 안정 전략 '매수 조건' 비교 연구 (v5.33)
+entry_study.py — 두 전략의 '사는 방법' 비교 연구 (v5.35)
 =========================================================
 [왜 필요한가]
 손절·목표를 아홉 가지로 바꿔도 안정 전략은 전부 마이너스였다.
 그러면 파는 규칙이 아니라 '사는 조건'이 문제일 가능성이 크다.
 실전 거래는 40건뿐이라, 감시 종목의 5년치 주가로 후보 조건들을 비교한다.
+
+[무엇을 비교하나] (v5.35에서 넓힘)
+  1) 안정: 언제 사는가 (조건 5가지)
+  2) 안정: 얼마에 사는가 (지금처럼 낮은 지정가 / 다음 날 시가에 바로)
+     → 지정가는 바로 오르는 종목을 놓치고 내리는 종목만 사게 될 수 있다
+  3) 모멘텀: 국내·미국 따로, 시장이 좋을 때만 사면 나아지는가
+  4) 모두: 같은 기간 지수를 들고 있는 것보다 나은가
 
 [중학생 설명]
 똑같은 방식으로 팔되 '언제 사는지'만 바꿔서 시합을 붙인다.
@@ -14,6 +21,8 @@ entry_study.py — 안정 전략 '매수 조건' 비교 연구 (v5.33)
   - 신호가 난 '다음 날'부터만 매매한다 (미래 정보 금지)
   - 수수료·세금을 뺀다. 같은 종목을 들고 있는 동안 나온 신호는 세지 않는다
   - 기간을 앞 60% / 뒤 40%로 나눠 '양쪽 모두' 좋아야 합격 (우연 걸러내기)
+  - 지수보다 못하면 불합격 (그럴 바엔 지수 ETF를 사는 게 낫다)
+  - 비교하는 조건이 많을수록 우연히 좋아 보이는 것이 섞인다 → 합격해도 더 지켜본다
   - 지금 살아남은 큰 회사들만 시험하므로 수익률이 실제보다 좋게 나온다
     → 절대 수익률이 아니라 '아무 때나'와의 차이를 본다
 
@@ -28,17 +37,19 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from indicators import calc_bollinger_bands, calc_macd, calc_rsi
+from momentum import M_DAY_GAIN, M_NEAR_HIGH, M_RS_THRESHOLD, M_VOL_MULT
 from performance_tracker import _trade_stats, simulate_trade
 from signals import precompute_stoch_cci
 from strategy_utils import get_benchmark_close, get_trade_costs, last_closed_date
 
 _KST = ZoneInfo("Asia/Seoul")
 _FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "entry_study.json")
-STUDY_VERSION = 1       # 후보 조건을 바꾸면 올린다 → 다음 실행에서 다시 계산
+STUDY_VERSION = 2       # 후보 조건을 바꾸면 올린다 → 다음 실행에서 다시 계산
 STUDY_EVERY_DAYS = 7    # 며칠마다 다시 계산할지
 MIN_TRADES = 30         # 앞·뒤 기간 각각 이 건수는 있어야 판정한다
 BASE = "아무 때나 (비교 기준)"
 CURRENT = "지금 방식 (RSI 40 미만 + 점수, 근사)"
+M_CURRENT = "지금 방식 (5조건)"
 
 
 def _flat(df) -> pd.DataFrame | None:
@@ -51,9 +62,51 @@ def _flat(df) -> pd.DataFrame | None:
     return out.dropna(subset=["Open", "High", "Low", "Close"])
 
 
+def _align(bench, index) -> pd.Series | None:
+    """지수를 종목의 날짜에 맞춘다. 지수가 쉰 날은 직전 값을 쓴다(미래 값은 쓰지 않는다)."""
+    if bench is None or not len(bench):
+        return None
+    b = bench.dropna()
+    if getattr(b.index, "tz", None) is not None:
+        b = pd.Series(b.values, index=b.index.tz_localize(None))
+    return b.reindex(index, method="ffill")
+
+
+def _ready(c: pd.Series) -> pd.Series:
+    """200일선까지 계산되는 날부터만 비교한다 (모든 조건을 같은 기간에서)."""
+    return c.rolling(200).mean().shift(20).notna()
+
+
+def _finish(규칙: dict, 준비됨: pd.Series) -> dict:
+    return {k: (s & 준비됨).fillna(False).astype(bool) for k, s in 규칙.items()}
+
+
+def momentum_rules(df: pd.DataFrame, bench, settings: dict) -> dict:
+    """momentum.py의 5조건을 날짜마다 계산하고, 시장이 좋을 때만 사는 경우와 비교한다."""
+    s = settings or {}
+    c, v = df["Close"], df["Volume"]
+    b = _align(bench, c.index)
+    규칙 = {BASE: pd.Series(True, index=c.index)}
+    if b is None:
+        return _finish(규칙, _ready(c))
+    강함 = (c.pct_change(20, fill_method=None) - b.pct_change(20, fill_method=None)) * 100
+    지금 = ((c >= c.rolling(20).max() * float(s.get("M_NEAR_HIGH", M_NEAR_HIGH)))
+            & (c.rolling(5).mean() > c.rolling(20).mean())
+            & (v >= v.rolling(20).mean() * float(s.get("M_VOL_MULT", M_VOL_MULT)))
+            & (c.pct_change(fill_method=None) * 100 >= float(s.get("M_DAY_GAIN", M_DAY_GAIN)))
+            & (강함 >= float(s.get("M_RS_THRESHOLD", M_RS_THRESHOLD))))
+    규칙.update({
+        M_CURRENT: 지금,
+        "지금 방식 + 지수 60일선 위": 지금 & (b > b.rolling(60).mean()),
+        "지금 방식 + 지수 120일선 위": 지금 & (b > b.rolling(120).mean()),
+        "지금 방식 + 종목 200일선 위": 지금 & (c > c.rolling(200).mean()),
+    })
+    return _finish(규칙, _ready(c))
+
+
 def entry_rules(df: pd.DataFrame, bench=None) -> dict:
     """
-    날짜마다 '오늘 종가 기준으로 매수 신호인가'를 조건별로 계산한다.
+    날짜마다 '오늘 종가 기준으로 매수 신호인가'를 조건별로 계산한다. (안정 전략)
     모든 값은 그날까지의 자료만 쓴다.
     """
     c, v = df["Close"], df["Volume"]
@@ -63,13 +116,9 @@ def entry_rules(df: pd.DataFrame, bench=None) -> dict:
     _, _, cci = precompute_stoch_cci(df, c)
 
     # 최근 60일 동안 지수보다 얼마나 더 올랐나
-    강함 = pd.Series(0.0, index=c.index)
-    if bench is not None and len(bench):
-        b = bench.dropna()
-        if getattr(b.index, "tz", None) is not None:
-            b = pd.Series(b.values, index=b.index.tz_localize(None))
-        b = b.reindex(c.index, method="ffill")
-        강함 = c.pct_change(60, fill_method=None) - b.pct_change(60, fill_method=None)
+    b = _align(bench, c.index)
+    강함 = (pd.Series(0.0, index=c.index) if b is None else
+            c.pct_change(60, fill_method=None) - b.pct_change(60, fill_method=None))
 
     # 지금 방식: signals.py의 차트 점수를 옮긴 것.
     # 재무·수급·뉴스는 과거 자료가 없어 빠졌으므로 '근사'다.
@@ -82,7 +131,6 @@ def entry_rules(df: pd.DataFrame, bench=None) -> dict:
     지금 = (rsi < 40) & (점수 >= 3) & (축 >= 2)
 
     장기상승 = (c > ma200) & (ma200 > ma200.shift(20))
-    준비됨 = ma200.shift(20).notna()      # 모든 조건을 같은 기간에서 비교한다
     규칙 = {
         BASE: pd.Series(True, index=c.index),
         CURRENT: 지금,
@@ -92,7 +140,7 @@ def entry_rules(df: pd.DataFrame, bench=None) -> dict:
         "강한 종목이 20일선 회복": (장기상승 & (ma50 > ma200) & (강함 > 0)
                                    & (c > ma20) & (c.shift() <= ma20.shift())),
     }
-    return {k: (s & 준비됨).fillna(False).astype(bool) for k, s in 규칙.items()}
+    return _finish(규칙, _ready(c))
 
 
 def entry_prices(df: pd.DataFrame) -> pd.Series:
@@ -106,32 +154,77 @@ def entry_prices(df: pd.DataFrame) -> pd.Series:
     return 후보.fillna(c).clip(lower=c * 0.95)
 
 
-def backtest_rule(df: pd.DataFrame, 신호: pd.Series, 진입: pd.Series, plan: dict) -> list:
-    """신호를 차례로 매매한다. 반환: [(신호 날짜, 비용 뺀 수익률 %)]"""
+def backtest_rule(df: pd.DataFrame, 신호: pd.Series, 진입: pd.Series | None, plan: dict,
+                  지수: pd.Series | None = None) -> list:
+    """
+    신호를 차례로 매매한다.
+    진입: 날짜별 지정가. None이면 신호 다음 날 시가에 바로 산다.
+    반환: [(신호 날짜, 비용 뺀 수익률 %, 같은 기간 지수 수익률 % 또는 None)]
+    """
     거래, 다음 = [], 0
     필요 = plan["order_bars"] + plan["hold_bars"]
     자리 = {d.strftime("%Y-%m-%d"): i for i, d in enumerate(df.index)}
     for i in (k for k, s in enumerate(신호.to_numpy()) if s):
         if i < 다음:
             continue                       # 아직 앞 거래가 안 끝났다
-        r = simulate_trade(df.iloc[i + 1:i + 1 + 필요], float(진입.iloc[i]), plan)
+        if i + 1 >= len(df):
+            break
+        가격 = float(df["Open"].iloc[i + 1] if 진입 is None else 진입.iloc[i])
+        r = simulate_trade(df.iloc[i + 1:i + 1 + 필요], 가격, plan)
         if r["상태"] == "보유중":
             break                          # 자료 끝 → 결과를 아직 모름
         다음 = 자리[r["청산일"]]
         if r["상태"] == "청산":
-            거래.append((df.index[i], r["수익률"]))
+            시장 = None
+            if 지수 is not None:
+                변화 = float(지수.iloc[다음]) / float(지수.iloc[i]) - 1
+                시장 = 변화 * 100 if 변화 == 변화 else None      # NaN이면 모름
+            거래.append((df.index[i], r["수익률"], 시장))
     return 거래
 
 
+def _plans(s: dict, market: str) -> tuple[dict, dict]:
+    """(안정, 모멘텀) 매매 계획. 파는 규칙은 지금 설정 그대로 쓴다."""
+    사는비용, 파는비용 = get_trade_costs(s, market)
+    비용 = {"buy_cost": 사는비용, "sell_cost": 파는비용}
+    안정 = {"stop_pct": float(s.get("STOP_LOSS", -5)), "t1_pct": float(s.get("TARGET_1", 12)),
+            "t2_pct": float(s.get("TARGET_2", 25)), "trail_pct": float(s.get("TRAILING_STOP", 8)),
+            "hold_bars": int(round(float(s.get("MAX_HOLDING_DAYS", 30)) * 5 / 7)),
+            "order_bars": int(s.get("ENTRY_ORDER_VALID_DAYS", 3)), "split": True, **비용}
+    모멘텀 = {"stop_pct": float(s.get("M_STOP", -2.5)), "t1_pct": float(s.get("M_TARGET", 5)),
+              "t2_pct": None, "trail_pct": float(s.get("M_TRAIL", 3)),
+              "hold_bars": int(s.get("M_HOLD_DAYS", 2)), "order_bars": 1, "split": False, **비용}
+    return 안정, 모멘텀
+
+
+def _summarize(모음: dict, 경계) -> list:
+    """조건별 성적표. 첫 줄(BASE)이 비교 기준이다."""
+    표 = []
+    for 이름, 거래 in 모음.items():
+        차이 = [r - m for _, r, m in 거래 if m is not None]
+        표.append({
+            "이름": 이름, **_trade_stats([r for _, r, _ in 거래]),
+            "지수대비": round(sum(차이) / len(차이), 2) if 차이 else None,
+            "앞": _trade_stats([r for d, r, _ in 거래 if d <= 경계]),
+            "뒤": _trade_stats([r for d, r, _ in 거래 if d > 경계]),
+        })
+    기준 = next(r for r in 표 if r["이름"] == BASE)
+    for r in 표:
+        # 합격: 앞·뒤 모두 건수가 충분하고, 플러스이며, '아무 때나'보다 좋고, 지수도 이겼다
+        r["합격"] = (r is not 기준 and (r["지수대비"] or 0) > 0 and all(
+            r[k]["n"] >= MIN_TRADES and r[k]["평균"] > max(0, 기준[k]["평균"]) for k in ("앞", "뒤")))
+    return 표
+
+
 def run_entry_study(종목목록: list, 가격조회함수, settings: dict) -> dict:
-    """감시 종목 전체로 매수 조건을 비교하고 entry_study.json에 저장한다."""
+    """감시 종목 전체로 사는 방법을 비교하고 entry_study.json에 저장한다."""
     s = settings or {}
     지수 = {}
     for m, t in (("KR", "^KS11"), ("US", "^GSPC")):
         b = _flat(가격조회함수(t, period="5y"))
         지수[m] = b["Close"] if b is not None else get_benchmark_close(s, m)
 
-    모음, 종목수 = {}, 0
+    묶음, 종목수 = {}, 0
     for 종목 in 종목목록:
         m = 종목.get("market", "")
         if m not in ("KR", "US"):
@@ -143,39 +236,30 @@ def run_entry_study(종목목록: list, 가격조회함수, settings: dict) -> d
             df = df[df.index <= pd.Timestamp(last_closed_date(m))]
             if len(df) < 300:
                 continue
-            사는비용, 파는비용 = get_trade_costs(s, m)
-            plan = {"stop_pct": float(s.get("STOP_LOSS", -5)), "t1_pct": float(s.get("TARGET_1", 12)),
-                    "t2_pct": float(s.get("TARGET_2", 25)), "trail_pct": float(s.get("TRAILING_STOP", 8)),
-                    "hold_bars": int(round(float(s.get("MAX_HOLDING_DAYS", 30)) * 5 / 7)),
-                    "order_bars": int(s.get("ENTRY_ORDER_VALID_DAYS", 3)), "split": True,
-                    "buy_cost": 사는비용, "sell_cost": 파는비용}
-            진입 = entry_prices(df)
-            for 이름, 신호 in entry_rules(df, 지수[m]).items():
-                모음.setdefault(이름, []).extend(backtest_rule(df, 신호, 진입, plan))
+            안정, 모멘텀 = _plans(s, m)
+            b = _align(지수[m], df.index)
+            조건, 지정가 = entry_rules(df, 지수[m]), entry_prices(df)
+            할일 = [("🛡️ 안정 · 낮은 지정가 (지금 방식)", 조건, 지정가, 안정),
+                    ("🛡️ 안정 · 다음 날 시가에 바로", 조건, None, {**안정, "order_bars": 1}),
+                    (f"⚡ 모멘텀 · {'국내' if m == 'KR' else '미국'}",
+                     momentum_rules(df, 지수[m], s), df["Close"], 모멘텀)]
+            새거래 = [(제목, 이름, backtest_rule(df, 신호, 진입, plan, b))
+                      for 제목, 규칙, 진입, plan in 할일 for 이름, 신호 in 규칙.items()]
+            for 제목, 이름, 거래 in 새거래:      # 한 종목이 끝까지 성공했을 때만 더한다
+                묶음.setdefault(제목, {}).setdefault(이름, []).extend(거래)
             종목수 += 1
         except Exception as e:
-            print(f"  ⚠️ 매수 조건 비교에서 {종목.get('ticker')} 제외: {e}")
+            print(f"  ⚠️ 사는 방법 비교에서 {종목.get('ticker')} 제외: {e}")
 
     결과 = {"생성일": datetime.now(_KST).strftime("%Y-%m-%d"), "버전": STUDY_VERSION,
-            "종목수": 종목수, "조건": []}
-    날짜들 = sorted(d for d, _ in 모음.get(BASE, []))
+            "종목수": 종목수, "묶음": []}
+    날짜들 = [d for 모음 in 묶음.values() for d, _, _ in 모음[BASE]]
     if not 날짜들:
         return 결과                        # 자료가 없으면 저장하지 않는다 → 다음 실행에서 재시도
-    경계 = 날짜들[0] + (날짜들[-1] - 날짜들[0]) * 0.6
-    결과["기간"] = f"{날짜들[0]:%Y-%m} ~ {날짜들[-1]:%Y-%m}"
-    결과["경계"] = f"{경계:%Y-%m}"
-
-    for 이름, 거래 in 모음.items():
-        결과["조건"].append({
-            "이름": 이름, **_trade_stats([r for _, r in 거래]),
-            "앞": _trade_stats([r for d, r in 거래 if d <= 경계]),
-            "뒤": _trade_stats([r for d, r in 거래 if d > 경계]),
-        })
-    기준 = next(r for r in 결과["조건"] if r["이름"] == BASE)
-    for r in 결과["조건"]:
-        # 합격: 앞·뒤 기간 모두 건수가 충분하고, 플러스이며, '아무 때나'보다 좋다
-        r["합격"] = r is not 기준 and all(
-            r[k]["n"] >= MIN_TRADES and r[k]["평균"] > max(0, 기준[k]["평균"]) for k in ("앞", "뒤"))
+    처음, 끝 = min(날짜들), max(날짜들)
+    경계 = 처음 + (끝 - 처음) * 0.6
+    결과.update({"기간": f"{처음:%Y-%m} ~ {끝:%Y-%m}", "경계": f"{경계:%Y-%m}",
+                 "묶음": [{"제목": k, "조건": _summarize(v, 경계)} for k, v in sorted(묶음.items())]})
     with open(_FILE, "w", encoding="utf-8") as f:
         json.dump(결과, f, ensure_ascii=False, indent=2)
     return 결과
@@ -195,15 +279,21 @@ def study_due(오늘: str | None = None) -> bool:
 
 def format_entry_study(결과: dict) -> str:
     """리포트에 넣을 글. 결과가 없으면 빈 문자열."""
-    if not 결과.get("조건"):
+    if not 결과.get("묶음"):
         return ""
-    줄 = [f"🧪 *안정 전략 매수 조건 비교* ({결과['기간']}, {결과['종목수']}종목 · 비용 차감)"]
-    for r in 결과["조건"]:
-        줄.append(f"  {'✅' if r['합격'] else '▫️'} {r['이름']}: 건당 {r['평균']:+.2f}% · "
-                  f"승률 {r['승률']}% ({r['n']}건) | 앞 {r['앞']['평균']:+.2f}% → 뒤 {r['뒤']['평균']:+.2f}%")
-    if any(r["합격"] for r in 결과["조건"]):
-        줄.append(f"  ✅ = {결과['경계']} 전후 모두 플러스이고 '아무 때나'보다 좋았던 조건")
+    줄 = [f"🧪 *사는 방법 비교* ({결과['기간']}, {결과['종목수']}종목 · 비용 차감)"]
+    for g in 결과["묶음"]:
+        줄.append(f"*{g['제목']}*")
+        for r in g["조건"]:
+            if not r["n"]:
+                줄.append(f"  ▫️ {r['이름']}: 거래 없음")
+                continue
+            지수 = "" if r["지수대비"] is None else f" · 지수 대비 {r['지수대비']:+.2f}%p"
+            줄.append(f"  {'✅' if r['합격'] else '▫️'} {r['이름']}: 건당 {r['평균']:+.2f}%{지수} · "
+                      f"승률 {r['승률']}% ({r['n']}건) | 앞 {r['앞']['평균']:+.2f}% → 뒤 {r['뒤']['평균']:+.2f}%")
+    if any(r["합격"] for g in 결과["묶음"] for r in g["조건"]):
+        줄.append(f"  ✅ = {결과['경계']} 전후 모두 플러스, '아무 때나'보다 좋고, 지수도 이긴 조건")
     else:
-        줄.append("  합격한 조건 없음 (앞·뒤 기간 모두 플러스이고 '아무 때나'보다 좋아야 합격)")
+        줄.append("  합격 없음 (앞·뒤 기간 모두 플러스 + '아무 때나'보다 좋음 + 지수보다 좋음)")
     줄.append("  ※ 지금도 남아 있는 큰 회사들만 시험해 실제보다 좋게 나옵니다. 자동 적용 안 함")
     return "\n".join(줄) + "\n"
