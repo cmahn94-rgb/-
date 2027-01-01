@@ -2,7 +2,7 @@
 ai_analyst.py — AI 시장 해석·뉴스 모듈 (Groq 1순위 / Gemini 폴백 / Gemini 검색)
 =============================================================================
 이 파일이 하는 일:
-  1) get_market_news_briefing()        — 오늘 시장 핵심 이슈 3개 (AI 검색 → 실패 시 RSS+AI)
+  1) get_market_news_briefing()        — 오늘 시장 핵심 이슈 3개 (실제 기사 제목 → AI 요약 → 대조)
   2) get_ai_market_commentary()        — 시장 코멘트 생성
   3) get_ai_signal_reasons_batch()     — 종목별 신호 이유 한 줄
   4) translate_to_korean_one_line_batch() — 영어 뉴스 번역
@@ -560,7 +560,7 @@ def _is_foreign(text: str) -> bool:
 
 def _cut(text, n: int) -> str:
     """n글자가 넘으면 단어 중간이 아니라 띄어쓰기에서 자르고 …를 붙인다."""
-    text = " ".join(str(text or "").split())
+    text = " ".join(re.sub(r"[*`]", "", str(text or "")).split())   # 굵게 표시 기호와 섞이지 않게
     if len(text) <= n:
         return text
     앞 = text[:n]
@@ -595,131 +595,177 @@ def _koreanize_briefing(items: list) -> list:
         if not isinstance(새, dict):
             return []
         새글 = {k: str(새.get(k) or "") for k in 칸들}
-        숫자 = lambda d: set(re.findall(r"\d+(?:\.\d+)?", " ".join(d.values())))
         if not 새글["title"] or _is_foreign(새글["title"]) or _is_foreign(새글["summary"]) \
-                or not 숫자(새글) <= 숫자(원):
+                or not _numbers(" ".join(새글.values())) <= _numbers(" ".join(원.values())):
             return []
         결과.append({**x, **새글})
     return 결과
 
 
-_INDEX_NAMES = {
-    "S&P500": r"S&P\s*500", "나스닥": r"나스닥|Nasdaq", "다우": r"다우|Dow",
-    "코스피": r"코스피|KOSPI", "코스닥": r"코스닥|KOSDAQ",
-}
+def _numbers(text: str) -> set:
+    """글에 나온 숫자 모음. 1,327과 1327은 같은 숫자로 본다."""
+    return set(re.findall(r"\d+(?:\.\d+)?", re.sub(r"(?<=\d),(?=\d)", "", text)))
 
 
-def _drop_conflicting_numbers(items: list) -> list:
+_감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
+
+
+def _pick_issues(heads: list, 시장: str, 오늘: str) -> list:
+    """AI에게 기사 '번호'를 고르게 한다. 번호가 없거나 틀린 이슈는 버린다."""
+    목록 = "\n".join(f"{i}. [{h.get('date', '')}] {h['title']} ({h.get('publisher', '')})"
+                     for i, h in enumerate(heads, 1))
+    raw = _call_ai(
+        "너는 증권사 시황 애널리스트다. 주어진 기사 제목에 적힌 사실만 쓴다. "
+        "제목에 없는 원인·전망·수치·종목을 덧붙이지 마라.",
+        f"오늘({오늘}) {시장} 관련 기사 제목들:\n{목록}\n\n"
+        "같은 사건은 하나로 묶고, 시장 영향이 크고 여러 언론사가 다룬 순서로 이슈 3개를 골라라. "
+        "모든 글은 한국어로 쓰고, 숫자는 제목에 있는 그대로 옮기고 단위를 바꾸지 마라. "
+        "아래 JSON 배열로만 답해. ids는 근거가 된 기사 번호다(같은 사건만, 최대 3개). "
+        '[{"ids":[1,4],"title":"이슈 제목(25자 이내)","sentiment":"호재|악재|중립",'
+        '"summary":"한 문장 요약(50자 이내)"}]',
+        max_tokens=600)
+    이슈, 쓴번호 = [], set()
+    for x in _parse_json_any(raw):
+        if not isinstance(x, dict) or not isinstance(x.get("ids"), list):
+            continue
+        ids = [i for i in x["ids"] if type(i) is int and 1 <= i <= len(heads) and i not in 쓴번호][:3]
+        if not ids or not str(x.get("title") or "").strip():
+            continue
+        쓴번호.update(ids)
+        이슈.append({"근거": [heads[i - 1] for i in ids], "title": str(x["title"]).strip(),
+                     "summary": str(x.get("summary") or "").strip(),
+                     "sentiment": x.get("sentiment") if x.get("sentiment") in _감성_아이콘 else "중립"})
+    return 이슈[:3]
+
+
+def _verify_issues(이슈: list) -> list:
     """
-    같은 지수의 등락률이 이슈마다 다르면 그 '관련' 줄을 지운다. (v5.33.2)
+    AI가 쓴 글을 근거 기사 제목과 대조해 True/False 목록을 돌려준다. (v5.34)
 
     [중학생 설명]
-    1번엔 S&P500 -0.90%, 2번엔 +0.19%라고 나온 적이 있다. 날짜가 다른 기사들의
-    숫자를 섞어 쓴 것이다. 어느 쪽이 오늘 값인지 알 수 없으니 둘 다 보여주지 않는다.
+    시험 답안을 두 번 채점하는 것과 같다.
+      1차(코드): 영어가 남았거나, 기사에 없는 숫자가 있으면 탈락
+      2차(AI): 따로 부른 AI가 오르내림이 뒤집혔거나 없는 말을 보탰는지 검사
+    2차 답을 못 받으면 확인이 안 된 것이므로 모두 탈락으로 친다.
     """
-    값들 = {k: set() for k in _INDEX_NAMES}
-    언급 = []
-    for x in items:
-        찾음 = {}
-        for 이름, 패턴 in _INDEX_NAMES.items():
-            m = re.search(rf"(?:{패턴})[^\d+\-−,]*([+\-−]?\d+(?:\.\d+)?)\s*%",
-                          str(x.get("stocks") or ""), re.I)
-            if m:
-                찾음[이름] = float(m.group(1).replace("−", "-"))
-                값들[이름].add(찾음[이름])
-        언급.append(찾음)
-    충돌 = {k for k, v in 값들.items() if len(v) > 1}
-    return [{**x, "stocks": ""} if 충돌 & set(찾음) else x for x, 찾음 in zip(items, 언급)]
+    합격 = []
+    for x in 이슈:
+        글 = f"{x['title']} {x['summary']}"
+        근거 = " ".join(h["title"] for h in x["근거"])
+        합격.append(not _is_foreign(x["title"]) and not _is_foreign(x["summary"])
+                    and _numbers(글) <= _numbers(근거))
+    if not any(합격):
+        return 합격
+    문제지 = "\n\n".join(
+        f"[{i}]\n기사 제목: " + " / ".join(h["title"] for h in x["근거"])
+        + f"\n요약: {x['title']} — {x['summary']} ({x['sentiment']})"
+        for i, x in enumerate(이슈, 1))
+    답 = _parse_json_any(_call_ai(
+        "너는 깐깐한 사실 확인 담당자다. 조금이라도 의심스러우면 false로 답한다.",
+        "각 요약이 기사 제목만으로 뒷받침되는지 검사해라. 다음 중 하나라도 있으면 false: "
+        "오름·내림이 반대다 / 제목에 없는 원인·전망·회사·나라가 있다 / 추측을 사실처럼 썼다 / "
+        "서로 다른 사건을 하나로 섞었다 / 호재·악재가 제목 내용과 반대다.\n\n"
+        + 문제지 + '\n\nJSON 배열로만 답해: [{"id":1,"ok":true}]',
+        max_tokens=300))
+    통과 = {d.get("id") for d in 답 if isinstance(d, dict) and d.get("ok") is True}
+    return [ok and i in 통과 for i, ok in enumerate(합격, 1)]
 
 
-def _format_briefing(items: list, 출처표시: str) -> str:
-    """브리핑 이슈 리스트(JSON) → 리포트 텍스트."""
-    감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
-    lines = [f"📰 *시장 주요 이슈* ({출처표시})"]
-    n = 0
-    for item in _drop_conflicting_numbers([x for x in items if isinstance(x, dict)]):
-        title = _cut(item.get("title"), 30)
-        if not title:
+def _headline_only(h: dict) -> dict | None:
+    """요약을 못 믿을 때 기사 제목만 보여준다. 영어 제목은 번역하되 숫자가 달라지면 버린다."""
+    제목 = h["title"]
+    if _is_foreign(제목):
+        번역 = translate_to_korean_one_line(제목)
+        if not 번역 or _is_foreign(번역) or not _numbers(번역) <= _numbers(제목):
+            return None
+        제목 = 번역
+    return {"근거": [h], "title": 제목, "summary": "", "sentiment": None}
+
+
+def _source_line(근거: list) -> str:
+    """'출처: 연합뉴스 01/04 08:50 외 1곳 · 원문' 한 줄."""
+    h = 근거[0]
+    다른곳 = len({x.get("publisher") for x in 근거} - {h.get("publisher")})
+    글 = " ".join(x for x in ("출처:", h.get("publisher") or "구글 뉴스", h.get("date", "")) if x)
+    if 다른곳:
+        글 += f" 외 {다른곳}곳"
+    if str(h.get("link", "")).startswith("https://"):
+        글 += f" · [원문]({h['link']})"
+    return 글
+
+
+def _format_issues(이슈: list) -> str:
+    """확인을 마친 이슈 → 리포트 글."""
+    if not 이슈:
+        return ""
+    줄 = ["📰 *시장 주요 이슈* (기사 제목과 대조)"]
+    for n, x in enumerate(이슈, 1):
+        if x["sentiment"] is None:
+            줄.append(f"  {n}. ⚪ {_cut(x['title'], 80)} [제목만]")
+        else:
+            줄.append(f"  {n}. {_감성_아이콘[x['sentiment']]} *{_cut(x['title'], 40)}* [{x['sentiment']}]")
+        if x["summary"]:
+            줄.append(f"     {_cut(x['summary'], 90)}")
+        줄.append(f"     {_source_line(x['근거'])}")
+    return "\n".join(줄) + "\n"
+
+
+def _search_briefing(시장: str, 오늘: str) -> str:
+    """
+    기사 목록을 못 받았을 때만 쓰는 예비 방법: AI가 직접 검색.
+    무엇을 읽었는지 대조할 수 없으므로 숫자가 든 이슈는 버리고, 확인 안 됨을 표시한다.
+    """
+    text, _src = call_gemini_search(
+        f"{오늘} 기준 {시장}에서 투자자가 알아야 할 가장 중요한 이슈 3가지를 실제 최근 기사로 찾아라. "
+        "모든 값은 한국어로, 숫자 없이 써라. 아래 JSON 배열로만 답해. "
+        '[{"title":"이슈 제목(25자 이내)","summary":"한 문장 요약(50자 이내)"}]', max_tokens=700)
+    줄 = []
+    for x in _koreanize_briefing(_parse_json_any(text)):
+        제목, 요약 = str(x["title"]), str(x.get("summary") or "")
+        if re.search(r"\d\s*(?:%|％|퍼센트|포인트|원|달러)", f"{제목} {요약}"):
             continue
-        n += 1
-        sentiment = item.get("sentiment", "중립")
-        stocks    = _cut(item.get("stocks"), 60)
-        summary   = _cut(item.get("summary"), 90)
-        lines.append(f"  {n}. {감성_아이콘.get(sentiment, '⚪')} *{title}* [{sentiment}]")
-        if stocks:
-            lines.append(f"     관련: {stocks}")
-        if summary:
-            lines.append(f"     {summary}")
-        if n >= 3:
-            break
-    return "\n".join(lines) + "\n" if n else ""
+        줄.append(f"  {len(줄) + 1}. ⚪ *{_cut(제목, 40)}*")
+        if 요약:
+            줄.append(f"     {_cut(요약, 90)}")
+    if not 줄:
+        return ""
+    return "📰 *시장 주요 이슈* (⚠️ AI 검색 · 기사와 대조 못 함)\n" + "\n".join(줄) + "\n"
 
 
 def get_market_news_briefing(market_time: str = "KST") -> str:
     """
-    오늘 시장의 핵심 이슈 3가지를 리포트 최상단 브리핑으로 만든다. (v5.28 재설계)
+    오늘 시장의 핵심 이슈 3가지를 리포트 최상단 브리핑으로 만든다. (v5.34 재설계)
 
-    [수집 방식 — 2단계]
-      1) AI 구글 검색(Grounding): AI가 직접 검색해서 이슈를 정리
-      2) 검색이 막히면: 구글 뉴스 RSS로 '진짜 기사 제목'을 모은 뒤
-         AI에게 "이 제목들 안에서만" 이슈를 고르게 한다.
-    [기존 문제] 검색이 429로 막히면 Groq에게 그냥 "오늘 이슈 알려줘"라고 물었다.
-      Groq는 인터넷을 못 보므로 날짜에 안 맞는 가짜 이슈를 지어낼 위험이 있었다.
-      → 이제 AI는 항상 실제 검색 결과나 실제 기사 제목을 근거로만 쓴다.
+    [중학생 설명]
+    예전엔 AI가 혼자 검색하고 읽고 요약해서, 잘못 읽어도 확인할 방법이 없었다.
+    이제는 봇이 진짜 기사 제목을 먼저 모으고, AI는 그중 번호를 고르고 요약만 한다.
+    그 요약을 기사 제목과 대조해서, 통과 못 하면 요약 대신 기사 제목을 그대로 보여준다.
+    지수 등락률은 AI가 쓰지 않는다. 주가 자료로 직접 계산한다(index_move_line).
 
     반환값: 브리핑 문자열 (실패 시 빈 문자열)
     """
     import datetime
     from zoneinfo import ZoneInfo
     now = datetime.datetime.now(ZoneInfo("Asia/Seoul"))
-    now_h = now.hour
-    if 9 <= now_h < 16:
-        시장_컨텍스트, 미국장 = "한국 주식시장(KOSPI/KOSDAQ) 장중", False
-    elif now_h >= 22 or now_h < 6:
-        시장_컨텍스트, 미국장 = "미국 주식시장(나스닥/S&P500) 장중", True
-    else:
-        시장_컨텍스트, 미국장 = "한국 장 마감 후·글로벌 시장", False
-
-    형식 = (
-        '아래 JSON 배열로만 답해. 설명·마크다운 금지. '
-        '[{"title":"이슈제목(15자 이내)","sentiment":"호재|악재|중립",'
-        '"stocks":"관련 종목·지수와 등락(모르면 빈칸)","summary":"한 줄 요약(40자 이내)"}] '
-        '이슈는 정확히 3개. 영어 기사를 봤더라도 모든 값은 반드시 한국어로 써. '
-        '등락률은 가장 최근 거래일 하루의 값만 쓰고, 날짜가 다른 기사의 숫자를 섞지 마. '
-        '오늘이 휴장일이면 직전 거래일 기준으로 써.'
-    )
-
-    # ── 1단계: AI 구글 검색 ───────────────────────────────
-    query = (f"{now:%Y-%m-%d} 기준 {시장_컨텍스트}에서 투자자가 알아야 할 "
-             f"가장 중요한 이슈 3가지를 실제 오늘 기사로 찾아 정리해줘. " + 형식)
-    text, _src = call_gemini_search(query, max_tokens=700)
-    items = _parse_json_any(text)
-    한국어 = _koreanize_briefing(items)
-    if 한국어:
-        return _format_briefing(한국어, "AI 실시간 검색")
-    # 검색은 됐는데 번역이 안 됐으면, 아래 2단계까지 실패했을 때만 원문을 쓴다
-    원문_브리핑 = _format_briefing(items, "AI 실시간 검색 · 번역 실패로 원문")
-
-    # ── 2단계: RSS 실제 헤드라인 + AI 정리 ─────────────────
+    오늘, 밤 = f"{now:%Y-%m-%d}", now.hour >= 22 or now.hour < 6
+    시장 = "미국 주식시장" if 밤 else "한국 주식시장"
     try:
         from data_loader import get_market_headlines
         heads = get_market_headlines("코스피 OR 코스닥 OR 증시", "ko", 12)
-        if 미국장 or now_h >= 16:
-            heads += get_market_headlines("stock market OR Nasdaq OR S&P 500", "en", 8)
+        if 밤 or now.hour >= 16:
+            heads = heads + get_market_headlines("stock market OR Nasdaq OR S&P 500", "en", 8)
     except Exception:
         heads = []
     if len(heads) < 3:
-        return 원문_브리핑
-    목록 = "\n".join(f"{i}. {h['title']} ({h['publisher']})" for i, h in enumerate(heads, 1))
-    raw = _call_ai(
-        "너는 증권사 시황 애널리스트다. 주어진 기사 제목 목록 안의 사실만 사용한다. "
-        "목록에 없는 사건·수치·종목을 절대 지어내지 마라. 영어 제목은 한국어로 옮겨라.",
-        f"오늘({now:%Y-%m-%d}) {시장_컨텍스트} 관련 최신 기사 제목들:\n{목록}\n\n"
-        f"같은 사건은 하나로 묶고, 시장 영향이 큰 순서로 이슈 3개를 골라라. " + 형식,
-        max_tokens=600,
-    )
-    return (_format_briefing(_koreanize_briefing(_parse_json_any(raw)), "뉴스 헤드라인 기반 AI 정리")
-            or 원문_브리핑)
+        return _search_briefing(시장, 오늘)
+
+    이슈 = _pick_issues(heads, 시장, 오늘)
+    합격 = _verify_issues(이슈)
+    print(f"  📰 시장 이슈: {len(이슈)}건 중 {sum(합격)}건 대조 통과 (기사 {len(heads)}건)")
+    결과 = [x if ok else _headline_only(x["근거"][0]) for x, ok in zip(이슈, 합격)]
+    if not 이슈:                       # AI가 답을 못 했으면 최신 한국어 기사 제목 3개
+        결과 = [_headline_only(h) for h in heads if not _is_foreign(h["title"])][:3]
+    return _format_issues([x for x in 결과 if x])
 
 
 def get_ai_market_commentary(

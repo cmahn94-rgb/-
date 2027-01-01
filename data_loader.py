@@ -810,7 +810,7 @@ def get_market_headlines(query: str, lang: str = "ko", max_items: int = 15,
     그럴듯한 가짜 뉴스를 지어낼 수 있다. 그래서 진짜 기사 제목을 먼저
     모아서 AI에게 주고, "이 안에서만 골라 요약해"라고 시킨다.
 
-    반환: [{"title", "publisher", "summary"}] 최신순
+    반환: [{"title", "publisher", "date", "link", "summary"}] 최신순 (date는 한국 시각)
     """
     import urllib.parse
     import xml.etree.ElementTree as _ET
@@ -836,6 +836,9 @@ def get_market_headlines(query: str, lang: str = "ko", max_items: int = 15,
         src = item.find("source")
         out.append({"title": title,
                     "publisher": (src.text or "").strip() if src is not None else "",
+                    "date": (pub.astimezone(timezone(timedelta(hours=9))).strftime("%m/%d %H:%M")
+                             if pub is not None else ""),
+                    "link": (item.findtext("link") or "").strip(),
                     "summary": _strip_html(item.findtext("description"))[:120],
                     "_pub": pub or datetime.now(timezone.utc)})
     out.sort(key=lambda x: x["_pub"], reverse=True)

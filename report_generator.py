@@ -142,6 +142,10 @@ def _inline_md(text: str) -> str:
     # `코드` → <code>코드</code>
     text = re.sub(r"`([^`]+)`", r"<code>\1</code>", text)
 
+    # [글자](https://주소) → 눌러서 여는 링크 (v5.34: 기사 원문)
+    text = re.sub(r'\[([^\]]+)\]\((https://[^)\s"]+)\)',
+                  r'<a href="\2" target="_blank" rel="noopener" style="color:#60a5fa">\1</a>', text)
+
     # ✅ ❌ 색상 처리
     text = text.replace("✅", '<span class="ok">✅</span>')
     text = text.replace("❌", '<span class="no">❌</span>')

@@ -866,68 +866,94 @@ class TestAIFailureVisibility:
 
 
 class TestAINews:
-    def test_briefing_falls_back_to_rss_headlines(self, monkeypatch):
-        """검색이 막히면 '실제 기사 제목'을 근거로 AI가 정리 (지어내기 방지)."""
-        ai = _reset_ai(monkeypatch)
-        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: ("", []))
-        import data_loader
-        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: [
-            {"title": f"코스피 기사 제목 {i}번 반도체 강세", "publisher": "연합"} for i in range(5)])
-        seen = {}
-        def fake_ai(sys_p, user, max_tokens=300):
-            seen["user"] = user
-            return '[{"title":"반도체 강세","sentiment":"호재","stocks":"","summary":"요약"}]'
-        monkeypatch.setattr(ai, "_call_ai", fake_ai)
-        out = ai.get_market_news_briefing()
-        assert "반도체 강세" in out and "헤드라인 기반" in out
-        assert "코스피 기사 제목 0번" in seen["user"]       # 실제 제목이 근거로 전달됨
+    HEADS = [
+        {"title": "코스피 1.2% 상승 마감…반도체 강세", "publisher": "연합뉴스", "date": "01/04 15:40",
+         "link": "https://news.google.com/a"},
+        {"title": "삼성전자 3% 올라 코스피 상승 견인", "publisher": "한국경제", "date": "01/04 15:42"},
+        {"title": "미 국채 금리 급등에 증시 부담", "publisher": "매일경제", "date": "01/04 14:00"},
+        {"title": "Oil jumps 4% on Iran tension", "publisher": "Reuters", "date": "01/04 13:00"}]
 
-    def test_briefing_no_headlines_no_fabrication(self, monkeypatch):
-        ai = _reset_ai(monkeypatch)
-        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: ("", []))
-        import data_loader
-        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: [])
-        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: (_ for _ in ()).throw(
-            AssertionError("근거 없이 AI를 부르면 안 됨")))
-        assert ai.get_market_news_briefing() == ""
-
-    # 2027-01-02 리포트에 실제로 나왔던 영문 브리핑
-    EN = [{"title": "Iran-tension oil surge", "sentiment": "악재",
-           "stocks": "S&P 500 -0.90%, Nasdaq -0.96%", "summary": "Trump-Iran threat lifts oil"},
-          {"title": "Treasury yields climb", "sentiment": "악재",
-           "stocks": "Nasdaq -0.03%, S&P 500 +0.19%", "summary": "Yield hikes pressure stocks"},
-          {"title": "AI stock slump", "sentiment": "악재",
-           "stocks": "Nvidia -1.3%", "summary": "AI-related chips face export scrutiny"}]
-    KO = [{"title": "이란 긴장에 유가 급등", "stocks": "S&P 500 -0.90%, 나스닥 -0.96%",
-           "summary": "이란 위협으로 유가가 올랐다"},
-          {"title": "미 국채 금리 상승", "stocks": "나스닥 -0.03%, S&P 500 +0.19%",
-           "summary": "금리 상승이 증시를 눌렀다"},
-          {"title": "AI 관련주 급락", "stocks": "엔비디아 -1.3%", "summary": "AI 칩 수출 규제 우려"}]
-
-    def _brief(self, monkeypatch, 번역, heads=()):
+    def _brief(self, monkeypatch, 이슈, 검사, heads=None, 번역=""):
+        """1번째 AI 호출 = 이슈 고르기, 2번째 = 사실 확인."""
         ai = _reset_ai(monkeypatch)
         import data_loader
-        monkeypatch.setattr(ai, "call_gemini_search",
-                            lambda *a, **k: (json.dumps(self.EN, ensure_ascii=False), []))
-        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: json.dumps(번역, ensure_ascii=False))
-        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: list(heads))
+        답 = iter([이슈, 검사])
+        self.질문 = []
+        def fake(s, u, max_tokens=300):
+            self.질문.append(u)
+            return json.dumps(next(답), ensure_ascii=False)
+        monkeypatch.setattr(ai, "_call_ai", fake)
+        monkeypatch.setattr(ai, "translate_to_korean_one_line", lambda x: 번역)
+        monkeypatch.setattr(data_loader, "get_market_headlines",
+                            lambda q, lang, n: (self.HEADS if heads is None else heads) if lang == "ko" else [])
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("기사가 있으면 검색 AI를 부르면 안 됨")))
         return ai.get_market_news_briefing()
 
-    def test_english_briefing_is_translated(self, monkeypatch):
-        out = self._brief(monkeypatch, self.KO)
-        assert "이란 긴장에 유가 급등" in out and "악재" in out and "Treasury" not in out
-        # S&P500이 -0.90%와 +0.19%로 엇갈리므로 두 줄은 빼고, 엔비디아 줄은 남긴다
-        assert "0.90" not in out and "0.19" not in out and "엔비디아 -1.3%" in out
+    def test_verified_issue_shows_source(self, monkeypatch):
+        out = self._brief(monkeypatch,
+                          [{"ids": [1, 2], "title": "반도체 강세에 코스피 상승", "sentiment": "호재",
+                            "summary": "코스피가 1.2% 올라 마감했다"}], [{"id": 1, "ok": True}])
+        assert "*반도체 강세에 코스피 상승* [호재]" in out and "1.2%" in out
+        assert "연합뉴스 01/04 15:40 외 1곳" in out and "[원문](https://news.google.com/a)" in out
+        assert "코스피 1.2% 상승 마감" in self.질문[0]      # 실제 제목이 근거로 전달됨
 
-    def test_translation_changing_numbers_is_rejected(self, monkeypatch):
-        틀림 = [dict(self.KO[0], stocks="S&P 500 -9.9%"), *self.KO[1:]]
-        out = self._brief(monkeypatch, 틀림)
-        assert "9.9" not in out and "번역 실패로 원문" in out
+    def test_invented_number_falls_back_to_headline(self, monkeypatch):
+        out = self._brief(monkeypatch,
+                          [{"ids": [1], "title": "코스피 급등", "sentiment": "호재", "summary": "7.7% 올랐다"},
+                           {"ids": [3], "title": "금리 급등 부담", "sentiment": "악재", "summary": ""}],
+                          [{"id": 1, "ok": True}, {"id": 2, "ok": True}])
+        assert "7.7" not in out and "코스피 1.2% 상승 마감…반도체 강세 [제목만]" in out
+        assert "*금리 급등 부담* [악재]" in out
 
-    def test_korean_briefing_skips_translation(self, monkeypatch):
+    def test_checker_rejects_or_is_silent(self, monkeypatch):
+        """사실 확인 AI가 거절하거나 답이 없으면 요약을 쓰지 않는다."""
+        이슈 = [{"ids": [3], "title": "국채 금리 하락에 증시 안도", "sentiment": "호재", "summary": ""}]
+        for 검사 in ([{"id": 1, "ok": False}], []):
+            out = self._brief(monkeypatch, 이슈, 검사)
+            assert "안도" not in out and "미 국채 금리 급등에 증시 부담 [제목만]" in out
+
+    def test_unknown_article_number_is_dropped(self, monkeypatch):
+        out = self._brief(monkeypatch, [{"ids": [99], "title": "지어낸 이슈", "summary": ""}], [])
+        assert "지어낸" not in out and "코스피 1.2% 상승 마감" in out     # 최신 제목으로 대체
+        assert "Oil jumps" not in out
+
+    def test_english_headline_translation_checked(self, monkeypatch):
+        이슈 = [{"ids": [4], "title": "Oil jumps", "sentiment": "악재", "summary": ""}]
+        assert "유가 4% 급등" in self._brief(monkeypatch, 이슈, [], 번역="이란 긴장에 유가 4% 급등")
+        assert self._brief(monkeypatch, 이슈, [], 번역="유가 9% 급등") == ""   # 숫자가 바뀐 번역은 버림
+
+    def test_no_headlines_uses_labeled_search_without_numbers(self, monkeypatch):
         ai = _reset_ai(monkeypatch)
-        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
-        assert ai._koreanize_briefing(self.KO) == self.KO
+        import data_loader
+        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: [])
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: (json.dumps([
+            {"title": "금리 인상 우려", "summary": "증시가 부담을 받았다"},
+            {"title": "나스닥 급락", "summary": "나스닥이 3.1% 내렸다"}], ensure_ascii=False), []))
+        out = ai.get_market_news_briefing()
+        assert "대조 못 함" in out and "금리 인상 우려" in out and "나스닥" not in out
+        monkeypatch.setattr(ai, "call_gemini_search", lambda *a, **k: ("", []))
+        assert ai.get_market_news_briefing() == ""
+
+    def test_koreanize_rejects_changed_numbers(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        영 = [{"title": "Oil jumps 4% today", "summary": ""}]
+        for 번역, 기대 in (("유가 4% 급등", 1), ("유가 9% 급등", 0)):
+            monkeypatch.setattr(ai, "_call_ai", lambda *a, t=번역, **k: json.dumps(
+                [{"title": t, "stocks": "", "summary": ""}], ensure_ascii=False))
+            assert len(ai._koreanize_briefing(영)) == 기대
+
+    def test_index_line_uses_prices(self):
+        from strategy_utils import index_move_line
+        s = pd.Series([100.0, 102.0, 101.0], index=pd.to_datetime(["2026-12-30", "2026-12-31", "2027-01-04"]))
+        줄 = index_move_line({"BENCH_KR_CLOSE": s, "BENCH_US_CLOSE": s.iloc[:2]}, _kst(2027, 1, 4, 11, 0))
+        assert "코스피 -0.98% (01/04 장중)" in 줄 and "S&P500 +2.00% (12/31 종가)" in 줄
+        assert index_move_line({}) == ""
+
+    def test_source_link_in_html(self):
+        from report_generator import _inline_md
+        assert '<a href="https://n.com/a?x=1&amp;y=2"' in _inline_md("출처 · [원문](https://n.com/a?x=1&y=2)")
+        assert "<a" not in _inline_md("[악재] (참고)")
 
     def test_cut_at_word_boundary(self):
         from ai_analyst import _cut

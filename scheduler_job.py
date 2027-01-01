@@ -45,6 +45,7 @@ import numpy as np  # 상관관계 계산용
 
 from config        import load_settings
 from stocks_loader import load_stocks, load_portfolio
+from strategy_utils import index_move_line
 from signals       import get_market_regime, calc_signals, calc_sell_signal, run_backtest, run_backtest_walkforward, calc_position_size
 from market_phase  import detect_market_phase
 from data_loader   import get_price_data, get_news_summary, clear_cache, bulk_download, bulk_download_weekly, get_today_open, _warmup_yfinance_crumb, get_vix_from_fred
@@ -1389,8 +1390,10 @@ def run_analysis(include_crypto=True, include_markets=None):
     리포트 += "─────────────────────────\n"
 
     # ── 시장 주요 이슈 브리핑 (알림 최상단) ─────────────────
-    # Gemini Google Search로 실시간 검색한 오늘의 이슈 3가지
-    # 토스 앱처럼 '지금 시장에서 가장 중요한 것 3개'를 먼저 보여줌
+    # 지수 등락은 주가 자료로 직접 계산하고(AI가 쓰지 않음), 이슈는 기사 제목과 대조한다
+    _지수줄 = index_move_line(settings)
+    if _지수줄:
+        리포트 += _지수줄
     브리핑 = get_market_news_briefing()
     if 브리핑:
         리포트 += 브리핑

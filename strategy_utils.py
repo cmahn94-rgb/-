@@ -230,3 +230,24 @@ def regime_ref_date(sig: dict) -> str | None:
         d = datetime.strptime(날짜, "%Y-%m-%d") - timedelta(days=1)
         return d.strftime("%Y-%m-%d")
     return 날짜
+
+
+def index_move_line(settings: dict, now=None) -> str:
+    """
+    코스피·S&P500의 최근 하루 등락을 주가 자료로 계산한 한 줄. (v5.34)
+
+    [중학생 설명]
+    기사 속 등락률은 며칠 전 것일 수 있다. 숫자는 AI에게 맡기지 않고
+    실제 지수 값으로 계산하고, 며칠 날짜의 값인지 같이 적는다.
+    """
+    칸 = []
+    for market, 이름 in (("KR", "코스피"), ("US", "S&P500")):
+        bench = get_benchmark_close(settings, market)
+        s = bench.dropna() if bench is not None else []
+        if len(s) < 2:
+            continue
+        날 = s.index[-1]
+        상태 = "종가" if 날.strftime("%Y-%m-%d") <= last_closed_date(market, now) else "장중"
+        등락 = (float(s.iloc[-1]) / float(s.iloc[-2]) - 1) * 100
+        칸.append(f"{이름} {등락:+.2f}% ({날:%m/%d} {상태})")
+    return f"📊 {' | '.join(칸)}\n" if 칸 else ""
