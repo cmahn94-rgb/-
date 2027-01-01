@@ -551,21 +551,100 @@ def _call_gemini(system_prompt: str, user_content: str, max_output_tokens: int =
 # 시장 주요 뉴스 브리핑 (알림 최상단 표시)
 # ─────────────────────────────────────────
 
+def _is_foreign(text: str) -> bool:
+    """한국어로 옮겨야 할 글인지. 회사 이름 정도(Nvidia 등)가 섞인 한국어는 괜찮다."""
+    영문 = len(re.findall(r"[A-Za-z]", text))
+    한글 = len(re.findall(r"[가-힣]", text))
+    return 영문 >= 4 and 영문 > 한글 * 2
+
+
+def _cut(text, n: int) -> str:
+    """n글자가 넘으면 단어 중간이 아니라 띄어쓰기에서 자르고 …를 붙인다."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= n:
+        return text
+    앞 = text[:n]
+    if " " in 앞[n // 2:]:
+        앞 = 앞[:앞.rfind(" ")]
+    return 앞.rstrip(" ,·") + "…"
+
+
+def _koreanize_briefing(items: list) -> list:
+    """
+    영어로 온 브리핑을 한국어로 옮긴다. 이미 한국어면 그대로, 번역에 실패하면 빈 리스트. (v5.33.2)
+
+    [중학생 설명]
+    AI에게 "한국어로 써"라고 해도 영어 기사를 읽으면 영어로 답할 때가 있다.
+    그래서 답을 받은 뒤에 한 번 더 확인한다. 번역하면서 숫자가 달라지면 버린다.
+    """
+    items = [x for x in items if isinstance(x, dict) and str(x.get("title") or "").strip()][:3]
+    칸들 = ("title", "stocks", "summary")
+    if not any(_is_foreign(str(x.get(k) or "")) for x in items for k in ("title", "summary")):
+        return items
+    원문 = [{k: str(x.get(k) or "") for k in 칸들} for x in items]
+    번역 = _parse_json_any(_call_ai(
+        "너는 금융 뉴스 번역가다. 뜻과 숫자를 바꾸지 말고 자연스러운 한국어로 옮긴다.",
+        "아래 JSON 배열의 값을 모두 한국어로 옮겨라. 숫자·부호·개수·순서는 그대로 두고, "
+        "title은 25자 이내, summary는 50자 이내의 완성된 문장으로 써라. "
+        "같은 모양의 JSON 배열로만 답해:\n" + json.dumps(원문, ensure_ascii=False),
+        max_tokens=700))
+    if len(번역) != len(items):
+        return []
+    결과 = []
+    for 원, 새, x in zip(원문, 번역, items):
+        if not isinstance(새, dict):
+            return []
+        새글 = {k: str(새.get(k) or "") for k in 칸들}
+        숫자 = lambda d: set(re.findall(r"\d+(?:\.\d+)?", " ".join(d.values())))
+        if not 새글["title"] or _is_foreign(새글["title"]) or _is_foreign(새글["summary"]) \
+                or not 숫자(새글) <= 숫자(원):
+            return []
+        결과.append({**x, **새글})
+    return 결과
+
+
+_INDEX_NAMES = {
+    "S&P500": r"S&P\s*500", "나스닥": r"나스닥|Nasdaq", "다우": r"다우|Dow",
+    "코스피": r"코스피|KOSPI", "코스닥": r"코스닥|KOSDAQ",
+}
+
+
+def _drop_conflicting_numbers(items: list) -> list:
+    """
+    같은 지수의 등락률이 이슈마다 다르면 그 '관련' 줄을 지운다. (v5.33.2)
+
+    [중학생 설명]
+    1번엔 S&P500 -0.90%, 2번엔 +0.19%라고 나온 적이 있다. 날짜가 다른 기사들의
+    숫자를 섞어 쓴 것이다. 어느 쪽이 오늘 값인지 알 수 없으니 둘 다 보여주지 않는다.
+    """
+    값들 = {k: set() for k in _INDEX_NAMES}
+    언급 = []
+    for x in items:
+        찾음 = {}
+        for 이름, 패턴 in _INDEX_NAMES.items():
+            m = re.search(rf"(?:{패턴})[^\d+\-−,]*([+\-−]?\d+(?:\.\d+)?)\s*%",
+                          str(x.get("stocks") or ""), re.I)
+            if m:
+                찾음[이름] = float(m.group(1).replace("−", "-"))
+                값들[이름].add(찾음[이름])
+        언급.append(찾음)
+    충돌 = {k for k, v in 값들.items() if len(v) > 1}
+    return [{**x, "stocks": ""} if 충돌 & set(찾음) else x for x, 찾음 in zip(items, 언급)]
+
+
 def _format_briefing(items: list, 출처표시: str) -> str:
     """브리핑 이슈 리스트(JSON) → 리포트 텍스트."""
     감성_아이콘 = {"호재": "🟢", "악재": "🔴", "중립": "⚪"}
     lines = [f"📰 *시장 주요 이슈* ({출처표시})"]
     n = 0
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        title = str(item.get("title", "")).strip()[:20]
+    for item in _drop_conflicting_numbers([x for x in items if isinstance(x, dict)]):
+        title = _cut(item.get("title"), 30)
         if not title:
             continue
         n += 1
         sentiment = item.get("sentiment", "중립")
-        stocks    = str(item.get("stocks", "")).strip()[:40]
-        summary   = str(item.get("summary", "")).strip()[:60]
+        stocks    = _cut(item.get("stocks"), 60)
+        summary   = _cut(item.get("summary"), 90)
         lines.append(f"  {n}. {감성_아이콘.get(sentiment, '⚪')} *{title}* [{sentiment}]")
         if stocks:
             lines.append(f"     관련: {stocks}")
@@ -605,7 +684,9 @@ def get_market_news_briefing(market_time: str = "KST") -> str:
         '아래 JSON 배열로만 답해. 설명·마크다운 금지. '
         '[{"title":"이슈제목(15자 이내)","sentiment":"호재|악재|중립",'
         '"stocks":"관련 종목·지수와 등락(모르면 빈칸)","summary":"한 줄 요약(40자 이내)"}] '
-        '이슈는 정확히 3개.'
+        '이슈는 정확히 3개. 영어 기사를 봤더라도 모든 값은 반드시 한국어로 써. '
+        '등락률은 가장 최근 거래일 하루의 값만 쓰고, 날짜가 다른 기사의 숫자를 섞지 마. '
+        '오늘이 휴장일이면 직전 거래일 기준으로 써.'
     )
 
     # ── 1단계: AI 구글 검색 ───────────────────────────────
@@ -613,8 +694,11 @@ def get_market_news_briefing(market_time: str = "KST") -> str:
              f"가장 중요한 이슈 3가지를 실제 오늘 기사로 찾아 정리해줘. " + 형식)
     text, _src = call_gemini_search(query, max_tokens=700)
     items = _parse_json_any(text)
-    if any(isinstance(x, dict) and x.get("title") for x in items):
-        return _format_briefing(items, "AI 실시간 검색")
+    한국어 = _koreanize_briefing(items)
+    if 한국어:
+        return _format_briefing(한국어, "AI 실시간 검색")
+    # 검색은 됐는데 번역이 안 됐으면, 아래 2단계까지 실패했을 때만 원문을 쓴다
+    원문_브리핑 = _format_briefing(items, "AI 실시간 검색 · 번역 실패로 원문")
 
     # ── 2단계: RSS 실제 헤드라인 + AI 정리 ─────────────────
     try:
@@ -625,7 +709,7 @@ def get_market_news_briefing(market_time: str = "KST") -> str:
     except Exception:
         heads = []
     if len(heads) < 3:
-        return ""
+        return 원문_브리핑
     목록 = "\n".join(f"{i}. {h['title']} ({h['publisher']})" for i, h in enumerate(heads, 1))
     raw = _call_ai(
         "너는 증권사 시황 애널리스트다. 주어진 기사 제목 목록 안의 사실만 사용한다. "
@@ -634,7 +718,8 @@ def get_market_news_briefing(market_time: str = "KST") -> str:
         f"같은 사건은 하나로 묶고, 시장 영향이 큰 순서로 이슈 3개를 골라라. " + 형식,
         max_tokens=600,
     )
-    return _format_briefing(_parse_json_any(raw), "뉴스 헤드라인 기반 AI 정리")
+    return (_format_briefing(_koreanize_briefing(_parse_json_any(raw)), "뉴스 헤드라인 기반 AI 정리")
+            or 원문_브리핑)
 
 
 def get_ai_market_commentary(
@@ -985,7 +1070,10 @@ def search_stock_news(name: str, ticker: str, 변동률: float = 0.0) -> list[st
     out = []
     for it in _parse_json_any(text):
         if isinstance(it, dict) and str(it.get("text", "")).strip():
-            out.append(str(it["text"]).strip()[:120])
+            글 = str(it["text"]).strip()
+            if _is_foreign(글):
+                글 = translate_to_korean_one_line(글) or 글
+            out.append(글[:120])
     return out[:3]
 
 

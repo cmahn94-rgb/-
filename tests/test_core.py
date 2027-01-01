@@ -891,6 +891,49 @@ class TestAINews:
             AssertionError("근거 없이 AI를 부르면 안 됨")))
         assert ai.get_market_news_briefing() == ""
 
+    # 2027-01-02 리포트에 실제로 나왔던 영문 브리핑
+    EN = [{"title": "Iran-tension oil surge", "sentiment": "악재",
+           "stocks": "S&P 500 -0.90%, Nasdaq -0.96%", "summary": "Trump-Iran threat lifts oil"},
+          {"title": "Treasury yields climb", "sentiment": "악재",
+           "stocks": "Nasdaq -0.03%, S&P 500 +0.19%", "summary": "Yield hikes pressure stocks"},
+          {"title": "AI stock slump", "sentiment": "악재",
+           "stocks": "Nvidia -1.3%", "summary": "AI-related chips face export scrutiny"}]
+    KO = [{"title": "이란 긴장에 유가 급등", "stocks": "S&P 500 -0.90%, 나스닥 -0.96%",
+           "summary": "이란 위협으로 유가가 올랐다"},
+          {"title": "미 국채 금리 상승", "stocks": "나스닥 -0.03%, S&P 500 +0.19%",
+           "summary": "금리 상승이 증시를 눌렀다"},
+          {"title": "AI 관련주 급락", "stocks": "엔비디아 -1.3%", "summary": "AI 칩 수출 규제 우려"}]
+
+    def _brief(self, monkeypatch, 번역, heads=()):
+        ai = _reset_ai(monkeypatch)
+        import data_loader
+        monkeypatch.setattr(ai, "call_gemini_search",
+                            lambda *a, **k: (json.dumps(self.EN, ensure_ascii=False), []))
+        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: json.dumps(번역, ensure_ascii=False))
+        monkeypatch.setattr(data_loader, "get_market_headlines", lambda *a, **k: list(heads))
+        return ai.get_market_news_briefing()
+
+    def test_english_briefing_is_translated(self, monkeypatch):
+        out = self._brief(monkeypatch, self.KO)
+        assert "이란 긴장에 유가 급등" in out and "악재" in out and "Treasury" not in out
+        # S&P500이 -0.90%와 +0.19%로 엇갈리므로 두 줄은 빼고, 엔비디아 줄은 남긴다
+        assert "0.90" not in out and "0.19" not in out and "엔비디아 -1.3%" in out
+
+    def test_translation_changing_numbers_is_rejected(self, monkeypatch):
+        틀림 = [dict(self.KO[0], stocks="S&P 500 -9.9%"), *self.KO[1:]]
+        out = self._brief(monkeypatch, 틀림)
+        assert "9.9" not in out and "번역 실패로 원문" in out
+
+    def test_korean_briefing_skips_translation(self, monkeypatch):
+        ai = _reset_ai(monkeypatch)
+        monkeypatch.setattr(ai, "_call_ai", lambda *a, **k: (_ for _ in ()).throw(AssertionError()))
+        assert ai._koreanize_briefing(self.KO) == self.KO
+
+    def test_cut_at_word_boundary(self):
+        from ai_analyst import _cut
+        assert _cut("Treasury yields climb", 20) == "Treasury yields…"
+        assert _cut("짧은 제목", 20) == "짧은 제목" and _cut(None, 5) == ""
+
     def test_curate_batch_chunks_and_parses(self, monkeypatch):
         ai = _reset_ai(monkeypatch)
         calls = []
