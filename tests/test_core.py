@@ -247,7 +247,7 @@ class TestPerformanceTracker:
             }]})
 
             def mock_price(ticker, period="3mo"):
-                dates = pd.date_range(datetime.now() - timedelta(days=10), periods=10, tz=KST)
+                dates = pd.date_range(datetime.now(KST) - timedelta(days=10), periods=10, tz=KST)
                 # v5.27: 신호일(5일 전) 다음 날 지정가(70000) 체결 → 1차 목표(+12%=78400)
                 #        절반 익절 → 고점 대비 -8% 트레일링으로 나머지 청산 = 최종 승
                 close = pd.Series([72000, 71000, 70500, 71000, 72000,
@@ -442,7 +442,7 @@ class TestUnfilledGrading:
                 "채점일": None, "결과": None, "수익률": None}]})
 
             def mp(t, period="3mo"):
-                d = pd.date_range(datetime.now() - timedelta(days=35),
+                d = pd.date_range(datetime.now(KST) - timedelta(days=35),
                                   periods=35, tz=KST)
                 c = pd.Series([100 + i * 0.3 for i in range(35)], index=d)
                 return pd.DataFrame({"Close": c, "High": c * 1.005,
@@ -483,7 +483,7 @@ class TestGradingAccuracy:
                 "채점일": None, "결과": None, "수익률": None}]})
 
             def mp(t, period="3mo"):
-                d = pd.date_range(datetime.now() - timedelta(days=len(종가들)),
+                d = pd.date_range(datetime.now(KST) - timedelta(days=len(종가들)),
                                   periods=len(종가들), tz=KST)
                 c = pd.Series(종가들, index=d)
                 return pd.DataFrame({"Close": c, "High": c * 1.005,
@@ -712,7 +712,7 @@ class TestRegradeOldVersion:
                 "채점일": "2026-11-01", "채점버전": "v5.26"}]})
 
             def mp(t, period="1y"):
-                d = pd.date_range(datetime.now() - timedelta(days=35), periods=30, tz=KST)
+                d = pd.date_range(datetime.now(KST) - timedelta(days=35), periods=30, tz=KST)
                 c = pd.Series([100, 105, 113, 115, 116] + [116] * 25, index=d)
                 return pd.DataFrame({"Close": c, "High": c * 1.005, "Low": c * 0.995}, index=d)
 
