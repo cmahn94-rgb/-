@@ -132,3 +132,101 @@ def last_closed_date(market: str, now=None) -> str:
     if market not in _SESSIONS or t.time() < _SESSIONS[market][2]:
         t -= timedelta(days=1)
     return t.strftime("%Y-%m-%d")
+
+
+# ── [v5.32] 시장 국면 필터 ────────────────────────────────────────
+# [중학생 설명]
+# 안정 전략은 '오르는 추세 속 잠깐 내린 종목(눌림목)'을 산다.
+# 그런데 시장 전체가 내려가는 중이면, 눌림목이 아니라 '계속 떨어지는 칼날'이 된다.
+# 실제로 7~9월(상승장)엔 건당 +2.7%였는데 10~12월(하락장)엔 건당 -4.8%였다.
+# 그래서 "지수(코스피·S&P500)가 이동평균선 위에 있나?"로 시장 날씨를 먼저 본다.
+#
+# [미래 정보 금지]
+# 신호가 나온 날 지수 종가는 아직 확정 전일 수 있으므로(아침 실행 등),
+# '그 전 거래일까지'의 종가만 보고 판단한다. 백테스트가 미래를 엿보면 안 된다.
+
+REGIME_FILTER_RULES = {
+    # 규칙 이름: (이동평균 일수, 이동평균이 올라가는 중이어야 하는지)
+    "ma20":    (20,  False),
+    "ma60":    (60,  False),
+    "ma120":   (120, False),
+    "ma60_up": (60,  True),
+}
+REGIME_FILTER_LABELS = {
+    "off":     "필터 없음",
+    "ma20":    "지수 > 20일선",
+    "ma60":    "지수 > 60일선",
+    "ma120":   "지수 > 120일선",
+    "ma60_up": "지수 > 60일선 & 60일선 상승",
+}
+
+
+def index_regime_ok(bench_close, 기준일: str | None, rule: str):
+    """
+    기준일 '전 거래일'까지의 지수로 시장 필터 통과 여부를 판정한다.
+
+    Args:
+        bench_close: 지수 종가 Series (날짜 인덱스)
+        기준일: "YYYY-MM-DD" (그 시장의 현지 날짜). None이면 가장 최근 종가 기준(오늘 판정용)
+        rule: REGIME_FILTER_RULES의 키, "off"면 항상 통과
+
+    반환: True(통과) / False(차단) / None(데이터 부족 → 판단 불가)
+    """
+    if rule == "off":
+        return True
+    if rule not in REGIME_FILTER_RULES or bench_close is None:
+        return None
+    try:
+        import pandas as pd
+        s = bench_close.dropna()
+        idx = s.index
+        if getattr(idx, "tz", None) is not None:
+            idx = idx.tz_localize(None)
+        s = pd.Series(s.values, index=idx)
+        if 기준일:
+            s = s[s.index < pd.Timestamp(기준일)]      # 전 거래일까지만
+        n, need_up = REGIME_FILTER_RULES[rule]
+        if len(s) < n + 6:
+            return None
+        ma = s.rolling(n).mean()
+        통과 = float(s.iloc[-1]) > float(ma.iloc[-1])
+        if need_up:
+            통과 = 통과 and float(ma.iloc[-1]) > float(ma.iloc[-6])   # 5거래일 전보다 상승
+        return bool(통과)
+    except Exception:
+        return None
+
+
+def regime_rule_from_settings(settings: dict) -> str:
+    """
+    settings.txt 숫자 설정 → 필터 규칙 이름.
+      REGIME_FILTER_MA = 0(끔) / 20 / 60 / 120
+      REGIME_FILTER_RISING = 1 이면 '이동평균선도 상승 중'까지 요구 (60일선에만 적용)
+    (settings.txt 로더는 숫자만 읽으므로 규칙을 숫자로 받는다)
+    """
+    try:
+        ma = int(float((settings or {}).get("REGIME_FILTER_MA", 0)))
+        rising = int(float((settings or {}).get("REGIME_FILTER_RISING", 0)))
+    except (TypeError, ValueError):
+        return "off"
+    if ma == 60 and rising:
+        return "ma60_up"
+    return {20: "ma20", 60: "ma60", 120: "ma120"}.get(ma, "off")
+
+
+def regime_ref_date(sig: dict) -> str | None:
+    """
+    과거 신호를 필터로 검증할 때 쓸 기준일.
+
+    [중학생 설명]
+    v5.31부터는 현지 날짜(기준봉일)가 기록돼 그대로 쓰면 된다.
+    그 전의 미국 신호는 한국 날짜라서, 새벽 신호는 뉴욕 날짜보다 하루 빠르다.
+    그대로 쓰면 아직 안 끝난 장의 종가를 미리 본 셈이 되므로 하루 앞당긴다.
+    """
+    if sig.get("기준봉일"):
+        return sig["기준봉일"]
+    날짜 = sig.get("날짜")
+    if 날짜 and sig.get("market") == "US":
+        d = datetime.strptime(날짜, "%Y-%m-%d") - timedelta(days=1)
+        return d.strftime("%Y-%m-%d")
+    return 날짜

@@ -525,10 +525,12 @@ class TestGradingAccuracy:
 class TestLegacyMigration:
     """구버전 채점 기록은 통계에서 분리하되 보존해야 한다 (v5.26)."""
 
-    def test_migration_separates_and_preserves(self):
+    def test_migration_separates_and_preserves(self, monkeypatch, tmp_path):
         import os, json
         import performance_tracker as pt
-        pt._LOG_FILENAME = "test_migration.json"
+        # 임시 폴더에서 실행 (v5.32: 예전엔 진짜 signal_log_legacy.json을 지웠다)
+        monkeypatch.setattr(pt, "__file__", str(tmp_path / "performance_tracker.py"))
+        monkeypatch.setattr(pt, "_LOG_FILENAME", "test_migration.json")
         legacy_p = os.path.join(
             os.path.dirname(os.path.abspath(pt.__file__)), "signal_log_legacy.json")
         for p in (pt._log_path(), legacy_p):
@@ -1060,3 +1062,166 @@ class TestV531:
                 "signals": [{"상태": "채점완료", "채점버전": v}]})
             assert pt.regrade_if_outdated(None, {}) is 기대
         assert len(호출) == 1
+
+
+# ═══════════════════════════════════════════════════════════
+# v5.32 시장 국면 필터 — 판정·미래정보 금지·검증 연구
+# ═══════════════════════════════════════════════════════════
+def _idx_series(vals, start="2026-01-01"):
+    import pandas as pd
+    return pd.Series(vals, index=pd.bdate_range(start, periods=len(vals)), dtype=float)
+
+
+class TestRegimeFilter:
+    def test_uptrend_passes_downtrend_blocks(self):
+        from strategy_utils import index_regime_ok
+        up = _idx_series([100 + i for i in range(150)])
+        down = _idx_series([250 - i for i in range(150)])
+        기준 = str(up.index[-1].date())
+        for rule in ("ma20", "ma60", "ma120", "ma60_up"):
+            assert index_regime_ok(up, 기준, rule) is True
+            assert index_regime_ok(down, 기준, rule) is False
+
+    def test_no_lookahead(self):
+        """신호 당일 급등으로 이평선을 넘어도, 전 거래일 기준이면 차단이어야 한다."""
+        from strategy_utils import index_regime_ok
+        vals = [200 - i * 0.5 for i in range(100)] + [400]   # 마지막 날(신호일)만 폭등
+        s = _idx_series(vals)
+        신호일 = str(s.index[-1].date())
+        assert index_regime_ok(s, 신호일, "ma20") is False    # 전날까지만 봄
+        assert index_regime_ok(s, None, "ma20") is True       # 당일 포함하면 통과(대조군)
+
+    def test_insufficient_and_off(self):
+        from strategy_utils import index_regime_ok
+        s = _idx_series([100] * 30)
+        assert index_regime_ok(s, None, "ma120") is None
+        assert index_regime_ok(None, None, "ma60") is None
+        assert index_regime_ok(None, None, "off") is True
+
+    def test_rule_from_settings(self):
+        from strategy_utils import regime_rule_from_settings as r
+        assert r({}) == "off" and r({"REGIME_FILTER_MA": 0}) == "off"
+        assert r({"REGIME_FILTER_MA": 60}) == "ma60"
+        assert r({"REGIME_FILTER_MA": 60, "REGIME_FILTER_RISING": 1}) == "ma60_up"
+        assert r({"REGIME_FILTER_MA": 120.0}) == "ma120"
+        assert r({"REGIME_FILTER_MA": 33}) == "off"
+
+
+class TestRegimeFilterStudy:
+    def test_study_splits_by_market_regime(self):
+        """상승장 신호(이익)와 하락장 신호(손실)를 필터가 정확히 가르는지."""
+        import performance_tracker as pt
+        idx = _idx_series([100 + i for i in range(130)] + [230 - i * 2 for i in range(60)])
+        settings = {"BENCH_KR_CLOSE": idx}
+        상승일 = str(idx.index[125].date())
+        하락일 = str(idx.index[185].date())
+        거래 = ([({"market": "KR", "날짜": 상승일}, 5.0)] * 6 +
+               [({"market": "KR", "날짜": 하락일}, -6.0)] * 6 +
+               [({"market": "CRYPTO_KRW", "날짜": 하락일}, 1.0)])
+        rows = {r["규칙"]: r for r in pt._regime_filter_study(거래, settings)}
+        assert rows["off"]["n"] == 13 and rows["off"]["현재"] is True
+        assert rows["ma60"]["n"] == 7 and rows["ma60"]["차단n"] == 6
+        assert rows["ma60"]["평균"] > 0 > rows["ma60"]["차단평균"]
+        assert rows["ma60"]["판단불가"] == 1          # 크립토는 지수 없음 → 통과 처리
+
+    def test_variant_study_contains_filter_and_report_line(self, monkeypatch, tmp_path):
+        import os, pandas as pd
+        import performance_tracker as pt
+        monkeypatch.setattr(pt, "_LOG_FILENAME", str(tmp_path / "log.json"))
+        monkeypatch.setattr(pt, "last_closed_date", lambda m: "2027-12-31")
+        monkeypatch.setattr(pt.os.path, "dirname", lambda p: str(tmp_path))
+        idx = _idx_series([100 + i for i in range(200)], start="2026-03-02")
+        sigs = []
+        for i in range(30):
+            d = str(idx.index[140 + i].date())
+            sigs.append({"id": f"s{i}", "날짜": d, "ticker": f"T{i}", "name": "t", "market": "KR",
+                         "전략": "안정", "진입가": 100, "목표가": 125, "손절가": 95,
+                         "상태": "채점완료", "채점버전": pt.GRADING_VERSION, "수익률": 1.0})
+        pt._save_log({"signals": sigs})
+
+        def mp(t, period="1y"):
+            d = pd.bdate_range("2026-03-02", periods=260)   # 모든 신호가 보유기한까지 가도록 넉넉히
+            c = pd.Series([100.0] * 260, index=d)
+            c.iloc[150:] = 113.0
+            # 저가를 낮게 둬서 모든 지정가(100)가 체결되게 함 (113 구간에서도)
+            return pd.DataFrame({"Open": c, "High": c * 1.001, "Low": c * 0.85, "Close": c})
+
+        study = pt.run_variant_study(mp, {"BENCH_KR_CLOSE": idx})
+        assert "국면필터" in study and len(study["국면필터"]["안정"]) == 5
+        txt = pt.format_variant_study(study, min_n=10)
+        assert "국면 필터 검증" in txt
+
+    def test_old_us_signal_date_is_shifted(self):
+        """한국 날짜로 적힌 옛 미국 신호는 하루 앞당겨 미래 종가를 못 보게 한다."""
+        from strategy_utils import regime_ref_date as f
+        assert f({"market": "US", "날짜": "2026-12-16"}) == "2026-12-15"
+        assert f({"market": "KR", "날짜": "2026-12-16"}) == "2026-12-16"
+        assert f({"market": "US", "날짜": "2027-01-06", "기준봉일": "2027-01-05"}) == "2027-01-05"
+
+
+# ═══════════════════════════════════════════════════════════
+# v5.32 예약 실행 문지기 (slot_gate)
+# ═══════════════════════════════════════════════════════════
+class TestSlotGate:
+    # 2027-01-04는 월요일
+    def test_early_waits_until_slot(self):
+        from slot_gate import decide
+        slot, 날짜, 초 = decide(_kst(2027, 1, 4, 7, 0), {})
+        assert (slot, 날짜) == ("morning", "2027-01-04") and 7200 <= 초 <= 7201
+
+    def test_too_early_gives_up(self):
+        from slot_gate import decide
+        assert decide(_kst(2027, 1, 4, 5, 0), {}) is None
+
+    def test_late_runs_original_slot(self):
+        from slot_gate import decide
+        assert decide(_kst(2027, 1, 4, 13, 30), {}) == ("morning", "2027-01-04", 0)
+        # 자정을 넘긴 밤 시간대는 전날 것
+        assert decide(_kst(2027, 1, 5, 2, 0), {}) == ("night", "2027-01-04", 0)
+
+    def test_done_slot_is_skipped(self):
+        from slot_gate import decide
+        done = {"morning": "2027-01-04"}
+        assert decide(_kst(2027, 1, 4, 10, 0), done) is None
+        assert decide(_kst(2027, 1, 4, 13, 30), done)[0] == "afternoon"   # 다음 시간대 대기
+        assert decide(_kst(2027, 1, 5, 9, 0), done) == ("morning", "2027-01-05", 0)
+
+    def test_weekend(self):
+        from slot_gate import decide
+        assert decide(_kst(2027, 1, 2, 9, 30), {}) is None                   # 토요일
+        assert decide(_kst(2027, 1, 3, 23, 40), {}) is None                  # 일요일 밤
+        assert decide(_kst(2027, 1, 9, 1, 0), {})[:2] == ("night", "2027-01-08")   # 금요일 밤 → 토 새벽
+
+    def test_private_repo_never_waits(self):
+        from slot_gate import decide
+        assert decide(_kst(2027, 1, 4, 8, 50), {}, 0) is None
+
+    def test_mark_and_check(self, monkeypatch, tmp_path):
+        import slot_gate as sg
+        monkeypatch.setattr(sg, "_STATE_FILE", str(tmp_path / "s.json"))
+        out = tmp_path / "out"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(out))
+        sg.main(["--check", "morning", "2027-01-04"])
+        sg.mark_done("morning", "2027-01-04")
+        sg.main(["--check", "morning", "2027-01-04"])
+        sg.main(["--check", "", ""])                                         # 직접 누른 실행
+        assert out.read_text().split() == ["run=true", "run=false", "run=true"]
+
+    def test_week_simulation_sends_each_slot_once(self):
+        """매시간 깨우기가 0~9시간 제멋대로 늦어도 평일 15번을 정확히 한 번씩 보낸다."""
+        import random
+        from slot_gate import decide
+        for seed in range(30):
+            rng = random.Random(seed)
+            도착 = sorted(_kst(2027, 1, 3, 15, 17) + timedelta(hours=h, minutes=rng.randint(0, 540))
+                          for h in range(0, 24 * 6))
+            state, 보냄, 끝 = {}, [], None
+            for t in 도착:
+                t = max(t, 끝) if 끝 else t          # 앞 실행이 끝날 때까지 줄 서기
+                d = decide(t, state)
+                if d:
+                    slot, 날짜, 초 = d
+                    state[slot] = 날짜
+                    보냄.append((날짜, slot))
+                    끝 = t + timedelta(seconds=초, minutes=6)
+            assert len(보냄) == len(set(보냄)) == 15

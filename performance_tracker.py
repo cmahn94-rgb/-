@@ -608,6 +608,41 @@ def format_performance_line(summary: dict) -> str:
 
 
 # ── 파라미터 비교 연구 (섀도 채점) ───────────────────────────────
+def _regime_filter_study(거래: list, settings: dict) -> list:
+    """
+    [v5.32] '국면 필터를 켰다면?'을 과거 거래로 검증한다.
+
+    거래: [(신호 dict, 현재 규칙 시뮬 수익률)]
+    반환: [{"규칙","이름","n","승률","평균","PF","차단n","차단평균","판단불가"}]
+
+    [중학생 설명]
+    같은 신호들을 '그날 지수가 이동평균선 위였는지'로 나눈다.
+    필터를 켰으면 통과분만 샀을 것이고, 차단분은 안 샀을 것이다.
+    통과분의 성적이 전체보다 확실히 좋고, 차단분이 확실히 나빴다면
+    필터가 '하락장 칼날 잡기'를 막아준다는 증거가 된다.
+    """
+    from strategy_utils import (REGIME_FILTER_RULES, REGIME_FILTER_LABELS,
+                                index_regime_ok, get_benchmark_close,
+                                regime_ref_date, regime_rule_from_settings)
+    현재_규칙 = regime_rule_from_settings(settings)
+    rows = []
+    for rule in ["off"] + list(REGIME_FILTER_RULES):
+        통과, 차단, 불가 = [], [], 0
+        for sig, ret in 거래:
+            bench = get_benchmark_close(settings, sig.get("market", ""))
+            ok = index_regime_ok(bench, regime_ref_date(sig), rule)
+            if ok is None:          # 지수 없음(크립토)·데이터 부족 → 통과로 취급
+                불가 += 1
+                ok = True
+            (통과 if ok else 차단).append(ret)
+        st = _trade_stats(통과)
+        cb = _trade_stats(차단)
+        rows.append({"규칙": rule, "이름": REGIME_FILTER_LABELS.get(rule, rule),
+                     "현재": rule == 현재_규칙,
+                     **st, "차단n": cb["n"], "차단평균": cb["평균"], "판단불가": 불가})
+    return rows
+
+
 def run_variant_study(가격조회함수, settings: dict | None = None) -> dict:
     """
     같은 신호들을 '다른 손절·목표·보유기간'으로 매매했다면 어땠을지 비교한다.
@@ -659,6 +694,7 @@ def run_variant_study(가격조회함수, settings: dict | None = None) -> dict:
     for 전략, vs in variants.items():
         sigs = [x for x in 후보 if x.get("전략") == 전략]
         bars_list = [(x, _bars(x)) for x in sigs]
+        현재_거래 = []          # [(신호, 수익률)] — 국면 필터 검증에 재사용
         for v in vs:
             rets = []
             for x, b in bars_list:
@@ -669,9 +705,12 @@ def run_variant_study(가격조회함수, settings: dict | None = None) -> dict:
                                    {**v, "buy_cost": 매수비용, "sell_cost": 매도비용})
                 if r["상태"] == "청산" and _is_num(r["수익률"]):
                     rets.append(r["수익률"])
+                    if v["현재"]:
+                        현재_거래.append((x, r["수익률"]))
             st = _trade_stats(rets)
             결과[전략].append({"이름": v["이름"], "현재": v["현재"], **st})
         결과[전략].sort(key=lambda z: z["평균"], reverse=True)
+        결과.setdefault("국면필터", {})[전략] = _regime_filter_study(현재_거래, s)
 
     try:
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "variant_study.json")
@@ -699,6 +738,21 @@ def format_variant_study(study: dict, min_n: int = 20) -> str:
         if not 현재 or 최선["이름"] != 현재["이름"]:
             줄.append(f"     ↳ 최선 후보({최선['이름']}): 건당 {최선['평균']:+.2f}% · "
                       f"승률 {최선['승률']}% · PF {최선['PF']} (n={최선['n']})")
+    # [v5.32] 국면 필터 검증 — '켰다면 손실을 얼마나 막았나'
+    for 전략, 아이콘 in (("안정", "🛡️"), ("모멘텀", "⚡")):
+        rows = (study.get("국면필터") or {}).get(전략) or []
+        base = next((r for r in rows if r["규칙"] == "off"), None)
+        cands = [r for r in rows if r["규칙"] != "off" and r["n"] >= max(10, min_n // 2)]
+        if not base or not cands:
+            continue
+        best = max(cands, key=lambda r: r["평균"])
+        머리 = f"  🚦 {아이콘} 국면 필터 검증: 필터 없음 건당 {base['평균']:+.2f}% (n={base['n']})"
+        if best["평균"] > base["평균"] and best["차단평균"] < base["평균"]:
+            # 통과분은 더 좋고 차단분은 더 나빴다 = 필터가 실제로 나쁜 신호를 걸렀다
+            줄.append(f"{머리} → {best['이름']}이면 건당 {best['평균']:+.2f}% · PF {best['PF']} "
+                      f"(n={best['n']}, 막았을 {best['차단n']}건 평균 {best['차단평균']:+.2f}%)")
+        else:
+            줄.append(f"{머리} → 필터 효과 없음 (어떤 필터도 성과를 개선하지 못함)")
     if len(줄) == 1:
         return ""
     줄.append("  ※ 자동 적용 안 함 — 표본이 쌓인 뒤 settings.txt에서 직접 조정")

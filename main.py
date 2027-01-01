@@ -5,8 +5,8 @@ main.py — 프로그램 진입점
 3) 분석 1회 실행 후 종료
 
 [GitHub Actions cron 지연 대응]
-GitHub cron은 정시 보장이 없다. 부하에 따라 수십 분~수 시간씩 밀릴 수 있다.
-따라서 "예정된 시간"이 아니라 "실제 실행된 KST 시각"을 보고 모드를 결정한다.
+예약 실행의 시간대는 slot_gate.py가 정한다. (v5.32)
+직접 누른 실행은 "예정된 시간"이 아니라 "실제 실행된 KST 시각"을 보고 모드를 결정한다.
 
 예약 시간 → 실제 실행 예시:
   09:00 KST 예약 → 09:42에 실행  → morning 모드 (08:30~10:30 허용)
@@ -16,12 +16,14 @@ GitHub cron은 정시 보장이 없다. 부하에 따라 수십 분~수 시간�
 허용 윈도우를 넓게 잡아서 cron이 1~2시간 밀려도 올바른 모드로 실행된다.
 """
 
+import os
 import sys
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from config import create_default_files, load_env, check_required_keys
 from scheduler_job import run_analysis
+from slot_gate import SLOTS, mark_done
 
 
 def get_run_mode() -> str:
@@ -77,7 +79,10 @@ if __name__ == "__main__":
     load_env()
     check_required_keys()   # 하이엔드: 필수 키 누락 시작 단계 점검
 
-    mode = get_run_mode()
+    # [v5.32] 예약 실행이면 문지기(slot_gate.py)가 정해준 시간대를 쓴다.
+    # 늦게 실행돼도 '원래 예정된' 분석을 하고, 직접 누른 실행은 예전처럼 지금 시각으로 정한다.
+    slot = os.getenv("RUN_SLOT", "")
+    mode = slot if slot in SLOTS else get_run_mode()
     kst_now = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%H:%M KST")
 
     print(f"\n▶ 분석 1회 실행... [{kst_now} → {mode} 모드]")
@@ -97,5 +102,9 @@ if __name__ == "__main__":
     else:
         print("  📌 예외 시간대(수동 실행 등) → 전체 분석")
         run_analysis(include_markets=None)
+
+    # 끝까지 성공했을 때만 '보냄'으로 기록 → 실패하면 다음 시도가 다시 보낸다
+    if slot in SLOTS and os.getenv("RUN_SLOT_DATE"):
+        mark_done(slot, os.environ["RUN_SLOT_DATE"])
 
     print("\n✅ 실행 완료")

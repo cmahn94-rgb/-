@@ -3,50 +3,71 @@ name: Quant Strategy Daily Run
 on:
   schedule:
     # ─────────────────────────────────────────────────────────────
-    # [중요] GitHub Actions cron은 UTC 기준이다.
-    # KST(한국) = UTC + 9 이므로, 원하는 KST 시각에서 9를 빼면 UTC 시각이 된다.
+    # [v5.32] 매시 17분에 깨우기를 시도한다. (UTC 일~금 = KST 월~토 새벽 포함)
     #
-    # 계산 예시:
-    #   KST 09:00 → UTC 00:00  (자정)
-    #   KST 15:30 → UTC 06:30
-    #   KST 23:30 → UTC 14:30
-    #
-    # [새벽에 알림이 오는 원인과 해결책]
-    # cron-job.org 같은 외부 트리거 서비스를 UTC/KST 혼동해서 설정하면
-    # 예상과 9시간 다른 시각에 실행된다.
-    # → 이 파일의 GitHub Actions 내장 cron만 사용하고 외부 트리거는 제거할 것.
-    #
-    # GitHub Actions cron 지연: 서버 부하 시 최대 5~10분 지연 가능.
-    # 아래 시각은 정각보다 0분으로 설정 (5분 버퍼 불필요, 실제 지연은 1~3분 수준)
+    # GitHub 예약은 4~9시간씩 늦게 도착한다(실제 기록). 그래서 시각을 딱 맞춰
+    # 한 번 예약하는 대신, 자주 깨워서 slot_gate.py가 판단하게 한다.
+    #   일찍 깸 → 09:00 / 15:30 / 23:30(KST)까지 기다렸다가 시작
+    #   늦게 깸 → 아직 안 보낸 시간대면 바로 시작
+    #   이미 보냄 → 몇 초 만에 종료
+    # 알림 시각을 바꾸려면 여기가 아니라 slot_gate.py의 SLOTS를 고친다.
     # ─────────────────────────────────────────────────────────────
+    - cron: '17 * * * 0-5'
 
-    # 09:00 KST — 한국 장 시작 (국내주식 + 크립토만 분석)
-    # KST 09:00 = UTC 00:00
-    - cron: '0 0 * * 1-5'     # 월~금 00:00 UTC = 월~금 09:00 KST
-
-    # 15:30 KST — 한국 장 마감 (국내주식 + 크립토만 분석)
-    # KST 15:30 = UTC 06:30
-    - cron: '30 6 * * 1-5'    # 월~금 06:30 UTC = 월~금 15:30 KST
-
-    # 23:30 KST — 미국 장 중반 (전체 분석: KR + US + 크립토)
-    # KST 23:30 = UTC 14:30
-    - cron: '30 14 * * 1-5'   # 월~금 14:30 UTC = 월~금 23:30 KST
-
-  # 수동 실행: GitHub 웹사이트 Actions 탭 → "Run workflow" 버튼으로 즉시 실행 가능
+  # 수동 실행: Actions 탭 → "Run workflow"
+  # 외부 알람(cron-job.org 등)에서 부를 때는 mode를 slot으로 보낸다
   workflow_dispatch:
-
-# ─────────────────────────────────────────────────────────────────
-# [동시 실행 방지]
-# 같은 그룹의 실행이 2개 이상 겹치면, 이전 것을 취소하고 새 것만 유지.
-# cancel-in-progress: true → 밀려서 쌓인 실행 모두 취소
-# ─────────────────────────────────────────────────────────────────
-concurrency:
-  group: quant-daily-run
-  cancel-in-progress: true
+    inputs:
+      mode:
+        description: 'now = 지금 바로 분석 / slot = 예약 시간대 규칙대로(중복이면 건너뜀)'
+        type: choice
+        options: [now, slot]
+        default: now
 
 jobs:
-  build:
+  # ── 1단계: 문지기 — 지금 보낼 시간대인지 판단하고, 이르면 기다린다 ──
+  gate:
     runs-on: ubuntu-latest
+    timeout-minutes: 200
+    permissions:
+      contents: read
+    # 예약끼리는 한 번에 하나만 기다린다(나머지는 줄만 선다). 수동 실행은 줄을 안 선다.
+    concurrency:
+      group: quant-gate-${{ github.event_name == 'schedule' && 'schedule' || github.run_id }}
+      cancel-in-progress: false
+    outputs:
+      run: ${{ steps.gate.outputs.run || steps.now.outputs.run }}
+      slot: ${{ steps.gate.outputs.slot }}
+      date: ${{ steps.gate.outputs.date }}
+    steps:
+      - name: Run now (manual)
+        id: now
+        if: github.event_name == 'workflow_dispatch' && inputs.mode != 'slot'
+        run: echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout code
+        if: steps.now.outputs.run != 'true'
+        uses: actions/checkout@v5
+        with:
+          ref: main      # 예약된 때가 아니라 '지금' 최신 상태를 읽는다
+
+      - name: Decide slot and wait
+        id: gate
+        if: steps.now.outputs.run != 'true'
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: python3 slot_gate.py
+
+  # ── 2단계: 실제 분석 ──────────────────────────────────────────
+  build:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    runs-on: ubuntu-latest
+
+    # 분석은 한 번에 하나만. 진행 중인 분석은 취소하지 않고 끝난 뒤 다음 것을 한다.
+    concurrency:
+      group: quant-daily-run
+      cancel-in-progress: false
 
     # docs/ 폴더를 커밋·푸시하기 위해 쓰기 권한 필요
     permissions:
@@ -60,20 +81,35 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@v5
+        with:
+          ref: main      # 기다리는 동안 올라온 기록까지 포함한 최신본
+
+      # 기다리는 사이 다른 실행이 이미 보냈으면 아래 단계를 모두 건너뛴다
+      - name: Check duplicate
+        id: dup
+        env:
+          RUN_SLOT:      ${{ needs.gate.outputs.slot }}
+          RUN_SLOT_DATE: ${{ needs.gate.outputs.date }}
+        run: python3 slot_gate.py --check "$RUN_SLOT" "$RUN_SLOT_DATE"
 
       - name: Set up Python
+        if: steps.dup.outputs.run == 'true'
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'   # 3.10 → 3.11 업그레이드 (성능 향상)
           cache: 'pip'
 
       - name: Install dependencies
+        if: steps.dup.outputs.run == 'true'
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run analysis
+        if: steps.dup.outputs.run == 'true'
         env:
+          RUN_SLOT:             ${{ needs.gate.outputs.slot }}
+          RUN_SLOT_DATE:        ${{ needs.gate.outputs.date }}
           TELEGRAM_TOKEN:       ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID:     ${{ secrets.TELEGRAM_CHAT_ID }}
           GEMINI_API_KEY:       ${{ secrets.GEMINI_API_KEY }}
@@ -98,19 +134,23 @@ jobs:
       # 레포 → Settings → Pages → Source: main / docs → Save
       # 이후 https://[계정명].github.io/[레포명] 으로 접속 가능
       - name: Push HTML report to GitHub Pages
-        if: success()
+        if: success() && steps.dup.outputs.run == 'true'
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add docs/
           # 성과 추적·헬스 로그도 커밋해야 누적됨 (없으면 매 실행 초기화)
-          git add -f signal_log.json health_log.json signal_log_legacy.json variant_study.json 2>/dev/null || true
+          # 하나가 없어도 나머지는 저장되도록 파일마다 따로 담는다
+          for f in signal_log.json health_log.json signal_log_legacy.json variant_study.json run_state.json; do
+            if [ -f "$f" ]; then git add -f "$f"; fi
+          done
           if git diff --cached --quiet; then
             echo "📋 HTML 변경사항 없음 — 커밋 건너뜀"
           else
             KST=$(TZ='Asia/Seoul' date '+%Y-%m-%d %H:%M KST')
             git commit -m "📊 리포트 업데이트: ${KST}"
-            git push
+            # 분석하는 동안 main에 코드가 올라왔으면 그 위에 얹어서 올린다
+            git push || { git pull --rebase --autostash origin main && git push; }
             echo "✅ GitHub Pages 배포 완료"
           fi
 
@@ -119,7 +159,7 @@ jobs:
       # git push 완료 후 GitHub Pages 배포까지 약 60초 대기 후 링크 전송.
       # 이렇게 해야 링크를 클릭했을 때 404가 나지 않음.
       - name: Send Telegram link after deployment
-        if: success()
+        if: success() && steps.dup.outputs.run == 'true'
         env:
           TELEGRAM_TOKEN:   ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

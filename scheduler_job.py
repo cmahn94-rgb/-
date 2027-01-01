@@ -1441,6 +1441,22 @@ def run_analysis(include_crypto=True, include_markets=None):
         리포트 += _ptg.format_gate_warning(_ptg.get_strategy_gate("안정", settings), "안정 전략")
     except Exception:
         pass
+    # [v5.32] 시장 국면 필터 (기본 꺼짐 — 검증 후 settings.txt REGIME_FILTER_MA로 켬)
+    try:
+        from strategy_utils import (regime_rule_from_settings, index_regime_ok,
+                                    get_benchmark_close, signal_base_date,
+                                    REGIME_FILTER_LABELS)
+        _rule = regime_rule_from_settings(settings)
+        if _rule != "off":
+            for _mk, _idx in (("KR", "코스피"), ("US", "S&P500")):
+                _ok = index_regime_ok(get_benchmark_close(settings, _mk),
+                                      signal_base_date(_mk), _rule)
+                if _ok is False:
+                    리포트 += (f"🚦 *시장 필터* ({REGIME_FILTER_LABELS[_rule]}) — {_idx} 조건 미달\n"
+                               f"   → {'국내' if _mk == 'KR' else '미국'} 종목 안정 신규 매수 *보류* "
+                               f"(아래 신호는 성과 추적용)\n")
+    except Exception as _e:
+        print(f"  ⚠️ 시장 필터 판정 실패: {_e}")
     if 매수신호_섹션:
         리포트 += 매수신호_섹션
     else:
@@ -1533,7 +1549,8 @@ def run_analysis(include_crypto=True, include_markets=None):
         _이미 = False
         try:
             with open(_study_path, encoding="utf-8") as _f:
-                _이미 = json.load(_f).get("생성일", "").startswith(_오늘)
+                _js = json.load(_f)
+                _이미 = _js.get("생성일", "").startswith(_오늘) and "국면필터" in _js
         except Exception:
             pass
         if not _이미:
@@ -1544,6 +1561,13 @@ def run_analysis(include_crypto=True, include_markets=None):
                     print(f"     {'★' if _row['현재'] else ' '} {_row['이름']:<28} "
                           f"n={_row['n']:>3} 승률 {_row['승률']:>5}% "
                           f"평균 {_row['평균']:+.2f}% PF {_row['PF']}")
+            for _전략 in ("안정", "모멘텀"):
+                print(f"  🚦 [{_전략}] 국면 필터 검증 (현재 매매규칙 기준, 신호 전 거래일 지수로 판정):")
+                for _row in (_study.get("국면필터") or {}).get(_전략, []):
+                    print(f"     {'★' if _row['현재'] else ' '} {_row['이름']:<24} "
+                          f"n={_row['n']:>3} 승률 {_row['승률']:>5}% 평균 {_row['평균']:+.2f}% "
+                          f"PF {_row['PF']} | 차단 {_row['차단n']}건 평균 {_row['차단평균']:+.2f}%"
+                          f" | 판단불가 {_row['판단불가']}건")
             _vtxt = _pt.format_variant_study(_study)
             if _vtxt:
                 리포트 += "\n" + _vtxt + "─────────────────────────\n"
